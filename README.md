@@ -38,6 +38,8 @@ Currently, the CLI supports the following commands:
   - `fusionauth check:common-config` - Checks to make sure common configuration settings are set.
 - OAuth 2.1 compliance check
   - `fusionauth check:oauth-2-1` - Checks FusionAuth configuration for OAuth 2.1 compliance.
+- Signing key CNSA (post-quantum) compliance check
+  - `fusionauth check:signing-keys` - Checks all FusionAuth signing keys against NSA CNSA 1.0/2.0 guidance.
 - Applications (beta)
   - `fusionauth application:create --name <name> --profile <spa|native|webapp> --redirect-uri <uri...> [--authorized-origin-url <url...>]` - Create an application in one of a few pre-defined, standard security profiles (spa, native, or webapp), automatically configuring the associated OAuth/JWT settings (and CORS headers, for spa — native apps don't go through a browser's CORS enforcement, so this is skipped for native). `--authorized-origin-url` is required if the app will make cross-origin requests from the browser, since enabling CORS alone doesn't allow any origin through — the origin still needs to be added to the system's CORS allowlist.
   - `fusionauth application:create [--name <name>] --data <json|@file.json>` - Create an application from a full custom JSON configuration, for cases the standard profiles don't cover. The JSON's own `name` field is used unless `--name` is explicitly passed, in which case it overrides the JSON.
@@ -208,3 +210,37 @@ For more information:
 - [OAuth 2.1 Specification (draft-ietf-oauth-v2-1-15)](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1-15)
 - [FusionAuth OAuth Configuration](https://fusionauth.io/docs/apis/applications)
 - [FusionAuth Tenant Configuration](https://fusionauth.io/docs/apis/tenants)
+
+## Signing Key CNSA (Post-Quantum) Compliance
+
+The `check:signing-keys` command retrieves every signing key configured on a FusionAuth instance and checks its algorithm and key length against the NSA's CNSA 1.0 and CNSA 2.0 approved algorithm guidance, as summarized in the advisory ["Immediate Actions to Push Toward Post-Quantum"](https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF) (PP-26-4956).
+
+### Usage
+
+```bash
+# Check all signing keys against both CNSA 1.0 and CNSA 2.0
+fusionauth check:signing-keys --key <api-key> --host <url>
+
+# Check against a single suite
+fusionauth check:signing-keys --key <api-key> --host <url> --suite 1.0
+fusionauth check:signing-keys --key <api-key> --host <url> --suite 2.0
+
+# Output as JSON
+fusionauth check:signing-keys --key <api-key> --host <url> --json
+```
+
+### What It Checks
+
+For each key, both its **algorithm** and **key/curve length** are evaluated:
+
+**CNSA 1.0** (causes exit 1 if any key fails):
+- ECDSA using curve P-384 (ES384, 384-bit) or P-521 (ES512, 521-bit)
+- RSA (RS256/RS384/RS512) with a modulus of at least 3072 bits
+- HMAC (HS384/HS512) with a key of at least 256 bits — HMAC is a symmetric algorithm and is not vulnerable to Shor's algorithm (which breaks RSA/ECDSA), only to Grover's algorithm, which at most halves its effective security bits. A 256-bit HMAC key retains the post-quantum security margin of AES-256.
+- Everything else — ES256 (P-256), HS256 (its underlying SHA-256 hash is below CNSA's SHA-384 minimum), EdDSA (Ed25519), RSA/EC/HMAC keys that don't meet the minimum length, and keys with no recognized algorithm — is flagged as non-compliant
+
+**CNSA 2.0** (informational — does not cause exit 1):
+- Requires ML-DSA-87 (post-quantum) for asymmetric digital signatures. Since FusionAuth does not currently issue post-quantum keys, every ECDSA/RSA/EdDSA key is reported as CNSA 2.0 non-compliant today; this is expected and tracks the industry-wide PQC migration, not a FusionAuth defect.
+- HMAC (HS384/HS512) with a key of at least 256 bits is treated as compliant, for the same reason as under CNSA 1.0 — it's a symmetric algorithm, outside Shor's algorithm's reach, and NSA's CNSA 2.0 FAQ confirms SHA-384/SHA-512 remain approved hashes.
+
+For more information, see the NSA advisory ["Immediate Actions to Push Toward Post-Quantum"](https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF) (PP-26-4956).
