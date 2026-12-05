@@ -249,10 +249,10 @@ The final summary is always printed, even if every key was hidden. `--quiet` has
 For each key, both its **algorithm** and **key/curve length** are evaluated:
 
 **CNSA 1.0** (causes exit 1 for in-use keys that fail; see "Exit Code and `--strict`" below):
-- ECDSA using curve P-384 (ES384, 384-bit) or P-521 (ES512, 521-bit)
-- RSA (RS256/RS384/RS512) with a modulus of at least 3072 bits
+- ECDSA using curve P-384 (ES384, 384-bit) or P-521 (ES512, 521-bit) — each checked against its own required curve size, not either/or
+- RSA with SHA-384/SHA-512 (RS384/RS512) and a modulus of at least 3072 bits
 - HMAC (HS384/HS512) with a key of at least 256 bits — HMAC is a symmetric algorithm and is not vulnerable to Shor's algorithm (which breaks RSA/ECDSA), only to Grover's algorithm, which at most halves its effective security bits. A 256-bit HMAC key retains the post-quantum security margin of AES-256.
-- Everything else — ES256 (P-256), HS256 (its underlying SHA-256 hash is below CNSA's SHA-384 minimum), EdDSA (Ed25519), RSA/EC/HMAC keys that don't meet the minimum length, and keys with no recognized algorithm — is flagged as non-compliant
+- Everything else — ES256 (P-256), RS256 and HS256 (their underlying SHA-256 hash is below CNSA's SHA-384 minimum, regardless of modulus/key size), EdDSA (Ed25519), RSA/EC/HMAC keys that don't meet the minimum length, and keys with no recognized algorithm — is flagged as non-compliant
 
 **CNSA 2.0** (informational — never causes exit 1):
 - Requires ML-DSA-87 (post-quantum) for asymmetric digital signatures. Since FusionAuth does not currently issue post-quantum keys, every ECDSA/RSA/EdDSA key is reported as CNSA 2.0 non-compliant today; this is expected and tracks the industry-wide PQC migration, not a FusionAuth defect.
@@ -264,15 +264,19 @@ By default, a non-compliant CNSA 1.0 key only causes a non-zero exit code if it'
 
 Pass `--strict` to fail on every CNSA 1.0 non-compliant key, regardless of whether it's in use. CNSA 2.0 non-compliance never affects the exit code, with or without `--strict`, since no FusionAuth key can pass it today (see above).
 
+If the usage scan itself couldn't complete (see "Key Usage Detection" below), every CNSA 1.0 non-compliant key is treated as blocking, the same as `--strict`, even without passing it — when "is this key in use?" can't be answered reliably, it's not safe to let that uncertainty silently exempt a weak key from failing the command.
+
 ### Excluded Keys
 
-FusionAuth auto-provisions one "OpenID Connect compliant HMAC using SHA-256/384/512" key per tenant (and one per tenant-scoped application like Tenant Manager) as infrastructure for client-secret-based ID token signing per the OIDC spec. These keys aren't user-manageable — they can't be rotated, resized, or deleted through normal key management — so they're excluded from the check entirely rather than reported as findings you can't act on.
+FusionAuth auto-provisions four fixed-name HMAC keys as infrastructure for client-secret-based ID token signing per the OIDC spec: `OpenID Connect compliant HMAC using SHA-256`, `OpenID Connect compliant HMAC using SHA-384`, `OpenID Connect compliant HMAC using SHA-512`, and `Tenant manager OpenID Connect compliant HMAC using SHA-256`. These names are fixed by FusionAuth and cannot be changed by an admin, and the keys aren't user-manageable — there's no way to rotate, resize, or delete them through normal key management — so they're excluded from the check entirely rather than reported as findings you can't act on.
+
+The exclusion matches on exact name (not a pattern) plus an HMAC key type, so an RSA/EC key can never be excluded via this path. Every excluded key's name and ID are still printed (and included as `excludedShadowKeys` in `--json` output) so the exclusion can be audited.
 
 ### Key Usage Detection
 
 For each key, the command also reports whether it's actually referenced anywhere on the instance — a tenant or application's `jwtConfiguration` (access/ID token signing), an identity provider, a webhook's signature configuration, or an entity type — versus just sitting unused. This distinguishes "flagged and actively signing tokens" from "flagged but it's an unused default key with no real exposure."
 
-Usage detection works by scanning tenants, applications, identity providers, webhooks, and entity types for any field that references a key by ID (e.g. `accessTokenKeyId`, `idTokenKeyId`, `signingKeyId`, `defaultVerificationKeyId`). It's a best-effort static scan of known field names, not a guarantee — if the API key used doesn't have permission to read one of those resource types, the result notes that the usage scan is incomplete, and "not referenced" results should be treated with caution.
+Usage detection works by scanning tenants, applications, identity providers, webhooks, and entity types for any field that references a key by ID (e.g. `accessTokenKeyId`, `idTokenKeyId`, `signingKeyId`, `defaultVerificationKeyId`). It's a best-effort static scan of known field names, not a guarantee — if one or more of those lookups doesn't complete (insufficient API key permissions, a server error, a network problem), the result notes that the usage scan is incomplete, "not referenced" results should be treated with caution, and every CNSA 1.0 non-compliant key is conservatively treated as blocking (see "Exit Code and `--strict`" above) rather than silently assumed unused.
 
 Note that FusionAuth's Key API does not always return a `length` for HMAC keys (the secret itself isn't returned by default), which is why some HMAC keys may show up as "length is unknown" even when they're in active use.
 

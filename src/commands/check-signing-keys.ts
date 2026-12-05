@@ -1,5 +1,5 @@
 import {Command, Option} from "@commander-js/extra-typings";
-import {FusionAuthClient, Key, KeyAlgorithm} from '@fusionauth/typescript-client';
+import {FusionAuthClient, Key, KeyAlgorithm, KeyType} from '@fusionauth/typescript-client';
 import chalk from "chalk";
 import {errorAndExit, logEvent} from '../utils.js';
 import {apiKeyOption, hostOption} from "../options.js";
@@ -41,6 +41,7 @@ interface JsonOutput {
     compliant: boolean;
     keysChecked: number;
     excludedShadowKeyCount: number;
+    excludedShadowKeys: Array<{ id: string; name: string }>;
     suite: CnsaSuite | 'both';
     strict: boolean;
     source: string;
@@ -88,8 +89,6 @@ const quietOption = new Option(
 export const NSA_GUIDANCE_REFERENCE = 'NSA PP-26-4956, "Immediate Actions to Push Toward Post-Quantum" (December 2026)';
 
 const CNSA1_MIN_RSA_MODULUS_BITS = 3072;
-/** Elliptic curve sizes (in bits) approved for ECDSA under CNSA 1.0: P-384 and P-521. */
-const CNSA1_APPROVED_EC_LENGTHS = [384, 521];
 /**
  * Minimum HMAC key length (in bits) required to match the CNSA symmetric-key bar
  * (AES-256). HMAC is a symmetric primitive — it is not vulnerable to Shor's
@@ -101,17 +100,32 @@ const CNSA1_APPROVED_EC_LENGTHS = [384, 521];
 const CNSA_MIN_HMAC_KEY_BITS = 256;
 
 /**
- * FusionAuth auto-provisions one of these per tenant as infrastructure to support
- * client-secret-based ID token signing per the OpenID Connect spec (the client
- * secret itself is the HMAC key). They are not user-manageable — there's no way
- * to rotate, resize, or delete them through normal key management — so they're
- * excluded entirely from the compliance check rather than reported as findings
- * the user can't act on.
+ * FusionAuth auto-provisions these as infrastructure to support client-secret-based
+ * ID token signing per the OpenID Connect spec (the client secret itself is the
+ * HMAC key): one named-SHA-256/384/512 triplet per tenant, plus one more for the
+ * built-in Tenant Manager tenant. Their names are fixed by FusionAuth and cannot
+ * be changed by an admin, so an exact name match is reliable here — unlike a
+ * suffix/pattern match, it can't also catch a user's own key that happens to be
+ * named similarly. They are not user-manageable — there's no way to rotate,
+ * resize, or delete them through normal key management — so they're excluded
+ * entirely from the compliance check rather than reported as findings the user
+ * can't act on.
+ *
+ * The HMAC type check is extra defense in depth: it guarantees an RSA/EC key can
+ * never be excluded via this path, even in the (currently impossible) event one
+ * somehow carried one of these exact names. Every excluded key's name/id is
+ * still surfaced in the output (see excludedShadowKeys) so the exclusion can be
+ * audited rather than taken on faith.
  */
-const OPENID_CONNECT_SHADOW_KEY_NAME_PATTERN = /OpenID Connect compliant HMAC using SHA-(256|384|512)$/i;
+const OPENID_CONNECT_SHADOW_KEY_NAMES = new Set([
+    'OpenID Connect compliant HMAC using SHA-256',
+    'OpenID Connect compliant HMAC using SHA-384',
+    'OpenID Connect compliant HMAC using SHA-512',
+    'Tenant manager OpenID Connect compliant HMAC using SHA-256',
+]);
 
 export function isOpenIdConnectShadowKey(key: Key): boolean {
-    return OPENID_CONNECT_SHADOW_KEY_NAME_PATTERN.test(key.name ?? '');
+    return key.type === KeyType.HMAC && OPENID_CONNECT_SHADOW_KEY_NAMES.has(key.name ?? '');
 }
 
 // -- Evaluation --------------------------------------------------------------
@@ -120,8 +134,11 @@ export function isOpenIdConnectShadowKey(key: Key): boolean {
  * Evaluates a single FusionAuth signing key against CNSA 1.0.
  *
  * CNSA 1.0 (Table II) approves:
- *  - ECDSA using Curve P-384 (or, per the advisory's inventory guidance, P-521)
- *  - RSA with a minimum 3072-bit modulus
+ *  - ECDSA using Curve P-384 (384-bit, ES384) or, per the advisory's inventory
+ *    guidance, Curve P-521 (521-bit, ES512)
+ *  - RSA with a minimum 3072-bit modulus and SHA-384/SHA-512 (RS384/RS512).
+ *    RS256 always fails: its SHA-256 hash is below CNSA's SHA-384 minimum,
+ *    regardless of modulus size.
  *  - HMAC, as a symmetric algorithm, is not vulnerable to Shor's algorithm and is
  *    treated as compliant when it uses an approved hash (SHA-384 or SHA-512 —
  *    CNSA's minimum hash size) and a key of at least 256 bits (CNSA's symmetric
@@ -142,11 +159,13 @@ export function evaluateCnsa1(algorithm: string | undefined, length: number | nu
             }
             break;
         case KeyAlgorithm.ES512:
-            if (length != null && !CNSA1_APPROVED_EC_LENGTHS.includes(length)) {
+            if (length != null && length !== 521) {
                 reasons.push(`ECDSA key length is ${length} bits; expected 521 bits (Curve P-521) for ES512.`);
             }
             break;
         case KeyAlgorithm.RS256:
+            reasons.push('RS256 uses SHA-256, which is below CNSA 1.0\'s SHA-384 minimum hash size; use RS384 or RS512 instead (with a modulus of at least 3072 bits).');
+            break;
         case KeyAlgorithm.RS384:
         case KeyAlgorithm.RS512:
             if (length == null) {
@@ -330,12 +349,19 @@ export function isRelevantlyCompliant(evalResult: KeyEvaluation, suiteFilter: Cn
  * Whether a key should be printed in --quiet mode. Quiet mode's purpose is to
  * hide noise, not signal: a compliant key is always hidden, and a non-compliant
  * key is hidden too *unless* it's actually in use (referenced by a tenant,
- * application, identity provider, webhook, or entity type) or --strict was
- * passed. This mirrors isBlockingFailure's usage/--strict policy, but applies
- * it directly to what's shown rather than to the exit code, and considers
- * whichever suite(s) are in scope for --suite rather than only CNSA 1.0.
+ * application, identity provider, webhook, or entity type), --strict was
+ * passed, or the usage scan itself was incomplete (in which case "not in use"
+ * can't be trusted, so nothing is hidden on that basis). This mirrors
+ * isBlockingFailure's policy, but applies it to what's shown rather than to the
+ * exit code, and considers whichever suite(s) are in scope for --suite rather
+ * than only CNSA 1.0.
  */
-export function shouldShowInQuietMode(evalResult: KeyEvaluation, suiteFilter: CnsaSuite | 'both', strict: boolean): boolean {
+export function shouldShowInQuietMode(
+    evalResult: KeyEvaluation,
+    suiteFilter: CnsaSuite | 'both',
+    strict: boolean,
+    usageScanIncomplete: boolean = false
+): boolean {
     const nonCompliant = suiteFilter === 'CNSA 2.0'
         ? !evalResult.cnsa2.compliant
         : suiteFilter === 'CNSA 1.0'
@@ -346,20 +372,28 @@ export function shouldShowInQuietMode(evalResult: KeyEvaluation, suiteFilter: Cn
         return false;
     }
 
-    return strict || evalResult.inUse;
+    return strict || usageScanIncomplete || evalResult.inUse;
 }
 
 /**
  * Determines whether a non-compliant key should count toward the command's
  * blocking/exit-code decision. CNSA 2.0 non-compliance is never blocking (see
  * evaluateCnsa2). CNSA 1.0 non-compliance only blocks when the key is actually
- * in use, unless --strict is passed, in which case every non-compliant key
- * blocks regardless of usage.
+ * in use, unless --strict is passed (every non-compliant key blocks regardless
+ * of usage) or the usage scan was incomplete — if one or more of the
+ * tenant/application/identity-provider/webhook/entity-type lookups failed,
+ * "not in use" can't be trusted, so it would be unsafe to let that silently
+ * exempt a non-compliant key from blocking.
  */
-export function isBlockingFailure(evalResult: KeyEvaluation, suiteFilter: CnsaSuite | 'both', strict: boolean): boolean {
+export function isBlockingFailure(
+    evalResult: KeyEvaluation,
+    suiteFilter: CnsaSuite | 'both',
+    strict: boolean,
+    usageScanIncomplete: boolean = false
+): boolean {
     if (suiteFilter === 'CNSA 2.0') return false;
     if (evalResult.cnsa1.compliant) return false;
-    return strict || evalResult.inUse;
+    return strict || usageScanIncomplete || evalResult.inUse;
 }
 
 export interface CheckSigningKeysResult {
@@ -372,6 +406,8 @@ export interface CheckSigningKeysResult {
     usageScanIncomplete?: boolean;
     /** Number of FusionAuth-managed OpenID Connect shadow keys excluded from the check (not user-manageable). */
     excludedShadowKeyCount?: number;
+    /** The excluded shadow keys themselves (id/name), so the exclusion can be audited rather than taken on faith. */
+    excludedShadowKeys?: Array<{ id: string; name: string }>;
     /** True if any evaluated key should cause a non-zero exit code, per the --strict policy (see isBlockingFailure). */
     hasBlockingFailures?: boolean;
 }
@@ -445,12 +481,15 @@ export async function executeCheckSigningKeys(options: {
 
         const usageIndex = buildKeyUsageIndex(sources);
         const checkableKeys = keysResponse.response.keys.filter(k => !isOpenIdConnectShadowKey(k));
-        const excludedShadowKeyCount = keysResponse.response.keys.length - checkableKeys.length;
+        const excludedShadowKeys = keysResponse.response.keys
+            .filter(k => isOpenIdConnectShadowKey(k))
+            .map(k => ({id: k.id || 'unknown', name: k.name || 'Unnamed Key'}));
+        const excludedShadowKeyCount = excludedShadowKeys.length;
         const evaluations = checkableKeys.map(k => evaluateKey(k, usageIndex));
         const allCompliant = evaluations.every(e => isRelevantlyCompliant(e, suiteFilter));
-        const hasBlockingFailures = evaluations.some(e => isBlockingFailure(e, suiteFilter, strict));
+        const hasBlockingFailures = evaluations.some(e => isBlockingFailure(e, suiteFilter, strict, usageScanIncomplete));
 
-        return {success: true, evaluations, suiteFilter, allCompliant, usageScanIncomplete, excludedShadowKeyCount, hasBlockingFailures};
+        return {success: true, evaluations, suiteFilter, allCompliant, usageScanIncomplete, excludedShadowKeyCount, excludedShadowKeys, hasBlockingFailures};
     } catch (e: unknown) {
         const message = e instanceof Error ? e.message : String(e);
         return {success: false, error: `Failed to retrieve keys: ${message}`};
@@ -485,13 +524,14 @@ const action = async function (options: {
             return;
         }
 
-        const {evaluations, suiteFilter, allCompliant = false, usageScanIncomplete = false, excludedShadowKeyCount = 0, hasBlockingFailures = false} = result;
+        const {evaluations, suiteFilter, allCompliant = false, usageScanIncomplete = false, excludedShadowKeyCount = 0, excludedShadowKeys = [], hasBlockingFailures = false} = result;
 
         if (jsonOutput) {
             const output: JsonOutput = {
                 compliant: allCompliant,
                 keysChecked: evaluations.length,
                 excludedShadowKeyCount,
+                excludedShadowKeys,
                 suite: suiteFilter,
                 strict,
                 source: 'NSA Immediate Actions to Push Toward Post-Quantum (PP-26-4956, December 2026)',
@@ -510,14 +550,17 @@ const action = async function (options: {
             console.log(JSON.stringify(output, null, 2));
         } else {
             if (excludedShadowKeyCount > 0 && !quiet) {
-                console.log(chalk.gray(`Excluded ${excludedShadowKeyCount} FusionAuth-managed OpenID Connect shadow key(s) (not user-manageable).`));
+                console.log(chalk.gray(`Excluded ${excludedShadowKeyCount} FusionAuth-managed OpenID Connect shadow key(s) (not user-manageable; matched by name and HMAC type):`));
+                for (const excluded of excludedShadowKeys) {
+                    console.log(chalk.gray(`  - "${excluded.name}" (${excluded.id})`));
+                }
             }
 
             if (evaluations.length === 0) {
                 console.log(chalk.yellow('No signing keys found.'));
             }
 
-            const keysToPrint = quiet ? evaluations.filter(e => shouldShowInQuietMode(e, suiteFilter, strict)) : evaluations;
+            const keysToPrint = quiet ? evaluations.filter(e => shouldShowInQuietMode(e, suiteFilter, strict, usageScanIncomplete)) : evaluations;
 
             for (const e of keysToPrint) {
                 console.log(chalk.cyan(`\nKey: "${e.name}" (${e.id})`));
@@ -540,7 +583,7 @@ const action = async function (options: {
                         for (const reason of e.cnsa1.reasons) {
                             console.log(chalk.red(`    - ${reason}`));
                         }
-                        if (!strict && !e.inUse) {
+                        if (!strict && !e.inUse && !usageScanIncomplete) {
                             console.log(chalk.gray(`    (not currently in use — won't fail the command unless --strict is passed)`));
                         }
                     }
@@ -569,7 +612,7 @@ const action = async function (options: {
                     ? chalk.green(`✓ CNSA 1.0: All ${evaluations.length} key(s) compliant`)
                     : chalk.red(`✗ CNSA 1.0: ${cnsa1FailCount}/${evaluations.length} key(s) non-compliant`));
 
-                if (!strict && cnsa1FailCount > 0 && cnsa1InUseFailCount < cnsa1FailCount) {
+                if (!strict && !usageScanIncomplete && cnsa1FailCount > 0 && cnsa1InUseFailCount < cnsa1FailCount) {
                     console.log(chalk.gray(`  (${cnsa1FailCount - cnsa1InUseFailCount} of those are unused and won't fail the command; pass --strict to include them)`));
                 }
             }
@@ -581,8 +624,8 @@ const action = async function (options: {
             console.log(chalk.cyan(`ℹ Usage: ${evaluations.length - unusedCount}/${evaluations.length} key(s) actively referenced by a tenant, application, identity provider, webhook, or entity type`));
 
             if (usageScanIncomplete) {
-                console.log(chalk.yellow('\n⚠ Usage scan incomplete: the API key lacked permission to read one or more of tenants, applications, identity providers, webhooks, or entity types.'));
-                console.log(chalk.yellow('  Keys shown as "not referenced" may actually be in use — treat those results with caution.'));
+                console.log(chalk.yellow('\n⚠ Usage scan incomplete: one or more lookups (tenants, applications, identity providers, webhooks, or entity types) did not complete successfully — this could be a permissions issue, a server error, or a network problem.'));
+                console.log(chalk.yellow('  Keys shown as "not referenced" may actually be in use — treat those results with caution. All CNSA 1.0 non-compliant keys are treated as blocking until the scan succeeds.'));
             }
 
             if (!quiet) {
@@ -597,7 +640,9 @@ const action = async function (options: {
             // non-compliant key poses no real risk since it isn't signing anything.
             // CNSA 2.0 non-compliance is never a hard failure, since FusionAuth
             // doesn't yet issue post-quantum (ML-DSA) keys. Pass --strict to fail
-            // on every CNSA 1.0 non-compliant key regardless of usage.
+            // on every CNSA 1.0 non-compliant key regardless of usage. If the usage
+            // scan itself was incomplete, every CNSA 1.0 non-compliant key is
+            // treated as blocking too, since "not in use" can't be trusted.
             process.exit(1);
         }
 

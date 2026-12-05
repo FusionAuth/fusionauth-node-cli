@@ -47,25 +47,37 @@ describe('evaluateCnsa1()', () => {
     assert.equal(result.compliant, true)
   })
 
+  test('ES512 at 384 bits is non-compliant (that length belongs to P-384/ES384, not P-521)', () => {
+    const result = evaluateCnsa1('ES512', 384)
+    assert.equal(result.compliant, false)
+    assert.match(result.reasons[0], /521/)
+  })
+
   test('ES256 (P-256) is never compliant', () => {
     const result = evaluateCnsa1('ES256', 256)
     assert.equal(result.compliant, false)
     assert.match(result.reasons[0], /P-384/)
   })
 
-  test('RSA with modulus >= 3072 bits is compliant', () => {
-    assert.equal(evaluateCnsa1('RS256', 3072).compliant, true)
-    assert.equal(evaluateCnsa1('RS384', 4096).compliant, true)
+  test('RSA with modulus >= 3072 bits and SHA-384/512 is compliant', () => {
+    assert.equal(evaluateCnsa1('RS384', 3072).compliant, true)
+    assert.equal(evaluateCnsa1('RS512', 4096).compliant, true)
+  })
+
+  test('RS256 is never compliant, regardless of modulus size (SHA-256 below CNSA hash minimum)', () => {
+    const result = evaluateCnsa1('RS256', 4096)
+    assert.equal(result.compliant, false)
+    assert.match(result.reasons[0], /SHA-256/)
   })
 
   test('RSA with modulus < 3072 bits is non-compliant', () => {
-    const result = evaluateCnsa1('RS256', 2048)
+    const result = evaluateCnsa1('RS384', 2048)
     assert.equal(result.compliant, false)
     assert.match(result.reasons[0], /3072/)
   })
 
   test('RSA with unknown length is non-compliant', () => {
-    const result = evaluateCnsa1('RS256', null)
+    const result = evaluateCnsa1('RS384', null)
     assert.equal(result.compliant, false)
     assert.match(result.reasons[0], /unknown/)
   })
@@ -199,6 +211,10 @@ describe('shouldShowInQuietMode()', () => {
     assert.equal(shouldShowInQuietMode(cnsa1OnlyFailure, 'CNSA 2.0', false), false)
     assert.equal(shouldShowInQuietMode(cnsa1OnlyFailure, 'CNSA 1.0', true), true)
   })
+
+  test('a non-compliant unused key is shown when the usage scan was incomplete, even without --strict', () => {
+    assert.equal(shouldShowInQuietMode(nonCompliantUnused, 'both', false, true), true)
+  })
 })
 
 describe('isBlockingFailure()', () => {
@@ -230,22 +246,40 @@ describe('isBlockingFailure()', () => {
     assert.equal(isBlockingFailure(nonCompliantInUse, 'CNSA 2.0', false), false)
     assert.equal(isBlockingFailure(nonCompliantInUse, 'CNSA 2.0', true), false)
   })
+
+  test('a non-compliant unused key blocks when the usage scan was incomplete, even without --strict', () => {
+    assert.equal(isBlockingFailure(nonCompliantUnused, 'CNSA 1.0', false, true), true)
+    assert.equal(isBlockingFailure(nonCompliantUnused, 'both', false, true), true)
+  })
+
+  test('an incomplete usage scan does not make CNSA 2.0 blocking', () => {
+    assert.equal(isBlockingFailure(nonCompliantInUse, 'CNSA 2.0', false, true), false)
+  })
 })
 
 describe('isOpenIdConnectShadowKey()', () => {
-  test('matches the three per-tenant OpenID Connect shadow key names', () => {
-    assert.equal(isOpenIdConnectShadowKey({ name: 'OpenID Connect compliant HMAC using SHA-256' }), true)
-    assert.equal(isOpenIdConnectShadowKey({ name: 'OpenID Connect compliant HMAC using SHA-384' }), true)
-    assert.equal(isOpenIdConnectShadowKey({ name: 'OpenID Connect compliant HMAC using SHA-512' }), true)
+  test('matches the four exact FusionAuth-managed key names when typed as HMAC', () => {
+    assert.equal(isOpenIdConnectShadowKey({ name: 'OpenID Connect compliant HMAC using SHA-256', type: 'HMAC' }), true)
+    assert.equal(isOpenIdConnectShadowKey({ name: 'OpenID Connect compliant HMAC using SHA-384', type: 'HMAC' }), true)
+    assert.equal(isOpenIdConnectShadowKey({ name: 'OpenID Connect compliant HMAC using SHA-512', type: 'HMAC' }), true)
+    assert.equal(isOpenIdConnectShadowKey({ name: 'Tenant manager OpenID Connect compliant HMAC using SHA-256', type: 'HMAC' }), true)
   })
 
-  test('matches tenant-prefixed variants (e.g. Tenant Manager)', () => {
-    assert.equal(isOpenIdConnectShadowKey({ name: 'Tenant manager OpenID Connect compliant HMAC using SHA-256' }), true)
+  test('does not match a name match without the HMAC type — e.g. an RSA/EC key with a coincidentally matching name', () => {
+    assert.equal(isOpenIdConnectShadowKey({ name: 'OpenID Connect compliant HMAC using SHA-256', type: 'RSA' }), false)
+    assert.equal(isOpenIdConnectShadowKey({ name: 'OpenID Connect compliant HMAC using SHA-384', type: 'EC' }), false)
+  })
+
+  test('does not match names that are merely similar — only the four exact names are excluded', () => {
+    assert.equal(isOpenIdConnectShadowKey({ name: 'My OpenID Connect compliant HMAC using SHA-256', type: 'HMAC' }), false)
+    assert.equal(isOpenIdConnectShadowKey({ name: 'OpenID Connect compliant HMAC using SHA-256 (backup)', type: 'HMAC' }), false)
+    assert.equal(isOpenIdConnectShadowKey({ name: 'openid connect compliant hmac using sha-256', type: 'HMAC' }), false)
   })
 
   test('does not match unrelated or user-created keys', () => {
-    assert.equal(isOpenIdConnectShadowKey({ name: 'Default signing key' }), false)
-    assert.equal(isOpenIdConnectShadowKey({ name: 'My custom HMAC key' }), false)
+    assert.equal(isOpenIdConnectShadowKey({ name: 'Default signing key', type: 'HMAC' }), false)
+    assert.equal(isOpenIdConnectShadowKey({ name: 'Tenant manager signing key', type: 'HMAC' }), false)
+    assert.equal(isOpenIdConnectShadowKey({ name: 'My custom HMAC key', type: 'HMAC' }), false)
     assert.equal(isOpenIdConnectShadowKey({}), false)
   })
 })
@@ -276,11 +310,11 @@ describe('executeCheckSigningKeys()', () => {
       .get('/api/key')
       .reply(200, {
         keys: [
-          { id: 'key-1', name: 'Good RSA', algorithm: 'RS384', length: 4096 },
-          { id: 'shadow-256', name: 'OpenID Connect compliant HMAC using SHA-256', algorithm: 'HS256' },
-          { id: 'shadow-384', name: 'OpenID Connect compliant HMAC using SHA-384', algorithm: 'HS384' },
-          { id: 'shadow-512', name: 'OpenID Connect compliant HMAC using SHA-512', algorithm: 'HS512' },
-          { id: 'shadow-tm-256', name: 'Tenant manager OpenID Connect compliant HMAC using SHA-256', algorithm: 'HS256' },
+          { id: 'key-1', name: 'Good RSA', algorithm: 'RS384', length: 4096, type: 'RSA' },
+          { id: 'shadow-256', name: 'OpenID Connect compliant HMAC using SHA-256', algorithm: 'HS256', type: 'HMAC' },
+          { id: 'shadow-384', name: 'OpenID Connect compliant HMAC using SHA-384', algorithm: 'HS384', type: 'HMAC' },
+          { id: 'shadow-512', name: 'OpenID Connect compliant HMAC using SHA-512', algorithm: 'HS512', type: 'HMAC' },
+          { id: 'shadow-tm-256', name: 'Tenant manager OpenID Connect compliant HMAC using SHA-256', algorithm: 'HS256', type: 'HMAC' },
         ],
       })
     mockEmptyUsageSources()
@@ -289,6 +323,25 @@ describe('executeCheckSigningKeys()', () => {
     assert.equal(result.evaluations.length, 1)
     assert.equal(result.evaluations[0].id, 'key-1')
     assert.equal(result.excludedShadowKeyCount, 4)
+    assert.deepEqual(
+      result.excludedShadowKeys.map(k => k.id).sort(),
+      ['shadow-256', 'shadow-384', 'shadow-512', 'shadow-tm-256'].sort()
+    )
+  })
+
+  test('does not exclude an RSA/EC key whose name coincidentally matches the shadow-key pattern', async () => {
+    nock(FA_HOST)
+      .get('/api/key')
+      .reply(200, {
+        keys: [
+          { id: 'key-1', name: 'OpenID Connect compliant HMAC using SHA-256', algorithm: 'RS384', length: 4096, type: 'RSA' },
+        ],
+      })
+    mockEmptyUsageSources()
+
+    const result = await executeCheckSigningKeys({ key: API_KEY, host: FA_HOST })
+    assert.equal(result.evaluations.length, 1)
+    assert.equal(result.excludedShadowKeyCount, 0)
   })
 
   test('allCompliant is true when every key passes the requested suite', async () => {
@@ -399,6 +452,24 @@ describe('executeCheckSigningKeys()', () => {
     nock(FA_HOST).get('/api/entity/type').reply(200, { entityTypes: [] })
 
     const result = await executeCheckSigningKeys({ key: API_KEY, host: FA_HOST })
+    assert.equal(result.hasBlockingFailures, true)
+  })
+
+  test('hasBlockingFailures is true for a non-compliant key reported as unused when the usage scan is incomplete', async () => {
+    nock(FA_HOST)
+      .get('/api/key')
+      .reply(200, {
+        keys: [{ id: 'key-1', name: 'Weak EC', algorithm: 'ES256', length: 256 }],
+      })
+    nock(FA_HOST).get('/api/tenant').reply(500, {})
+    nock(FA_HOST).get('/api/application').reply(200, { applications: [] })
+    nock(FA_HOST).get('/api/identity-provider').reply(200, { identityProviders: [] })
+    nock(FA_HOST).get('/api/webhook').reply(200, { webhooks: [] })
+    nock(FA_HOST).get('/api/entity/type').reply(200, { entityTypes: [] })
+
+    const result = await executeCheckSigningKeys({ key: API_KEY, host: FA_HOST })
+    assert.equal(result.usageScanIncomplete, true)
+    assert.equal(result.evaluations[0].inUse, false)
     assert.equal(result.hasBlockingFailures, true)
   })
 })
