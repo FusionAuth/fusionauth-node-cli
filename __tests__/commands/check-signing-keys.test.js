@@ -12,6 +12,7 @@ import {
   shouldShowInQuietMode,
   buildKeyUsageIndex,
   isOpenIdConnectShadowKey,
+  isNonSigningSecret,
 } from '../../src/commands/check-signing-keys.js'
 
 beforeEach(() => {
@@ -284,6 +285,19 @@ describe('isOpenIdConnectShadowKey()', () => {
   })
 })
 
+describe('isNonSigningSecret()', () => {
+  test('matches generic Secret-type key entries', () => {
+    assert.equal(isNonSigningSecret({ type: 'Secret' }), true)
+  })
+
+  test('does not match actual signing key types', () => {
+    assert.equal(isNonSigningSecret({ type: 'HMAC' }), false)
+    assert.equal(isNonSigningSecret({ type: 'RSA' }), false)
+    assert.equal(isNonSigningSecret({ type: 'EC' }), false)
+    assert.equal(isNonSigningSecret({}), false)
+  })
+})
+
 describe('executeCheckSigningKeys()', () => {
   test('returns evaluations for every key retrieved', async () => {
     nock(FA_HOST)
@@ -342,6 +356,27 @@ describe('executeCheckSigningKeys()', () => {
     const result = await executeCheckSigningKeys({ key: API_KEY, host: FA_HOST })
     assert.equal(result.evaluations.length, 1)
     assert.equal(result.excludedShadowKeyCount, 0)
+  })
+
+  test('excludes generic Secret-type entries from evaluation', async () => {
+    nock(FA_HOST)
+      .get('/api/key')
+      .reply(200, {
+        keys: [
+          { id: 'key-1', name: 'Good RSA', algorithm: 'RS384', length: 4096, type: 'RSA' },
+          { id: 'secret-1', name: 'Some stored secret', algorithm: 'None', type: 'Secret' },
+        ],
+      })
+    mockEmptyUsageSources()
+
+    const result = await executeCheckSigningKeys({ key: API_KEY, host: FA_HOST, strict: true, suite: '1.0' })
+    assert.equal(result.evaluations.length, 1)
+    assert.equal(result.evaluations[0].id, 'key-1')
+    assert.equal(result.excludedSecretKeyCount, 1)
+    assert.deepEqual(result.excludedSecretKeys, [{ id: 'secret-1', name: 'Some stored secret' }])
+    // The only real signing key is compliant, so even in --strict mode nothing should block —
+    // confirming the Secret entry isn't being evaluated as a failing signing key.
+    assert.equal(result.hasBlockingFailures, false)
   })
 
   test('allCompliant is true when every key passes the requested suite', async () => {
@@ -509,5 +544,35 @@ describe('buildKeyUsageIndex()', () => {
       { entityType: 'tenant', id: 't-1', name: 'T', data: { id: 'key-1', name: 'not a key reference' } },
     ])
     assert.equal(index.size, 0)
+  })
+
+  test('indexes each ID in a plural *KeyIds array field', () => {
+    const index = buildKeyUsageIndex([
+      {
+        entityType: 'application',
+        id: 'app-1',
+        name: 'My App',
+        data: {
+          jwtConfiguration: {
+            accessTokenVerificationKeyIds: ['key-1', 'key-2'],
+            idTokenVerificationKeyIds: ['key-2'],
+            verificationKeyIds: ['key-3'],
+          },
+        },
+      },
+    ])
+
+    assert.equal(index.get('key-1').length, 1)
+    assert.equal(index.get('key-1')[0].field, 'jwtConfiguration.accessTokenVerificationKeyIds[0]')
+    assert.equal(index.get('key-2').length, 2)
+    assert.equal(index.get('key-3').length, 1)
+  })
+
+  test('ignores non-string entries within a *KeyIds array', () => {
+    const index = buildKeyUsageIndex([
+      { entityType: 'tenant', id: 't-1', name: 'T', data: { verificationKeyIds: [null, 42, 'key-1', ''] } },
+    ])
+    assert.equal(index.get('key-1').length, 1)
+    assert.equal(index.size, 1)
   })
 })

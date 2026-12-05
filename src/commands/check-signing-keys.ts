@@ -42,6 +42,8 @@ interface JsonOutput {
     keysChecked: number;
     excludedShadowKeyCount: number;
     excludedShadowKeys: Array<{ id: string; name: string }>;
+    excludedSecretKeyCount: number;
+    excludedSecretKeys: Array<{ id: string; name: string }>;
     suite: CnsaSuite | 'both';
     strict: boolean;
     source: string;
@@ -128,6 +130,18 @@ export function isOpenIdConnectShadowKey(key: Key): boolean {
     return key.type === KeyType.HMAC && OPENID_CONNECT_SHADOW_KEY_NAMES.has(key.name ?? '');
 }
 
+/**
+ * The Key API also returns generic `Secret` entries: non-cryptographic stored
+ * values (algorithm "None") that aren't signing/verification keys at all. If
+ * these aren't filtered out, they're evaluated as failing signing keys (no
+ * recognized algorithm), which can make `--strict`/in-use checks fail even
+ * when every actual signing key is CNSA-compliant. They're excluded from the
+ * check entirely, the same as the OpenID Connect shadow keys.
+ */
+export function isNonSigningSecret(key: Key): boolean {
+    return key.type === KeyType.Secret;
+}
+
 // -- Evaluation --------------------------------------------------------------
 
 /**
@@ -142,8 +156,11 @@ export function isOpenIdConnectShadowKey(key: Key): boolean {
  *  - HMAC, as a symmetric algorithm, is not vulnerable to Shor's algorithm and is
  *    treated as compliant when it uses an approved hash (SHA-384 or SHA-512 —
  *    CNSA's minimum hash size) and a key of at least 256 bits (CNSA's symmetric
- *    key minimum). HMAC-SHA256 (HS256) fails: not because HMAC itself is weak,
- *    but because SHA-256 falls below CNSA 1.0's SHA-384 minimum hash size.
+ *    key minimum). HMAC-SHA256 (HS256) fails this literal reading of CNSA 1.0
+ *    (which specifies SHA-384/512 for all hashing use, with no HMAC carve-out) —
+ *    even though HMAC's forgery-resistance relies on PRF/MAC security rather
+ *    than the hash's collision resistance, so SHA-256's weaker collision margin
+ *    doesn't carry over to HMAC the same way it does for signatures.
  * It does not approve EdDSA or elliptic curves other than P-384/P-521.
  */
 export function evaluateCnsa1(algorithm: string | undefined, length: number | null | undefined): SuiteEvaluation {
@@ -175,7 +192,7 @@ export function evaluateCnsa1(algorithm: string | undefined, length: number | nu
             }
             break;
         case KeyAlgorithm.HS256:
-            reasons.push('HMAC-SHA256 uses SHA-256, which is below CNSA 1.0\'s SHA-384 minimum hash size; use HS384 or HS512 instead.');
+            reasons.push('HS256 is non-compliant: CNSA 1.0 specifies SHA-384/512 for all hashing use, including inside HMAC. (Note: this is a literal reading of the published standard, not a statement that HS256 is cryptographically broken — HMAC\'s forgery-resistance depends on PRF/MAC security, not the hash\'s collision resistance, so SHA-256\'s weaker collision margin doesn\'t carry over the same way it does for signatures.) Use HS384 or HS512 to match the standard.');
             break;
         case KeyAlgorithm.HS384:
         case KeyAlgorithm.HS512:
@@ -214,7 +231,9 @@ export function evaluateCnsa1(algorithm: string | undefined, length: number | nu
  * HMAC is treated the same as under CNSA 1.0: as a symmetric primitive it is not
  * at risk from Shor's algorithm, and NSA's CNSA 2.0 FAQ confirms SHA-384/SHA-512
  * remain approved hashes. So HS384/HS512 with a key of at least 256 bits are
- * compliant; HS256 is not, since SHA-256 is below the CNSA hash minimum.
+ * compliant; HS256 is not, per a literal reading of CNSA 2.0's SHA-384 hash
+ * minimum, even though that minimum's rationale (collision resistance) doesn't
+ * actually bear on HMAC's forgery-resistance the way it does for signatures.
  */
 export function evaluateCnsa2(algorithm: string | undefined, length: number | null | undefined): SuiteEvaluation {
     switch (algorithm) {
@@ -222,7 +241,7 @@ export function evaluateCnsa2(algorithm: string | undefined, length: number | nu
             return {
                 suite: 'CNSA 2.0',
                 compliant: false,
-                reasons: ['HMAC-SHA256 uses SHA-256, which is below CNSA 2.0\'s SHA-384 minimum hash size; use HS384 or HS512 instead.'],
+                reasons: ['HS256 is non-compliant: CNSA 2.0 specifies SHA-384/512 for all hashing use, including inside HMAC. (Note: this is a literal reading of the published standard, not a statement that HS256 is cryptographically broken — HMAC\'s forgery-resistance depends on PRF/MAC security, not the hash\'s collision resistance, so SHA-256\'s weaker collision margin doesn\'t carry over the same way it does for signatures.) Use HS384 or HS512 to match the standard.'],
             };
         case KeyAlgorithm.HS384:
         case KeyAlgorithm.HS512: {
@@ -270,16 +289,21 @@ export function evaluateKey(key: Key, usageIndex?: Map<string, KeyUsage[]>): Key
 /**
  * Recursively walks a FusionAuth configuration object (tenant, application,
  * identity provider, webhook, entity type, etc.) looking for fields that
- * reference a signing/verification key by ID — any field named "keyId" or
+ * reference a signing/verification key by ID — a field named "keyId" or
  * ending in "KeyId" (e.g. accessTokenKeyId, idTokenKeyId, signingKeyId,
- * defaultVerificationKeyId, requestSigningKeyId, keyTransportEncryptionKeyId).
+ * defaultVerificationKeyId, requestSigningKeyId, keyTransportEncryptionKeyId),
+ * or a field named "keyIds" or ending in "KeyIds" holding an array of key IDs
+ * (e.g. accessTokenVerificationKeyIds, idTokenVerificationKeyIds,
+ * verificationKeyIds — see the 1.69.0 key configuration update guide).
  *
  * This is a best-effort static scan: it covers every key reference field
  * exposed by the FusionAuth TypeScript client at the time of writing, but new
  * fields added in future FusionAuth versions won't be found until this list
- * (effectively, the "*KeyId" naming convention) is confirmed to still hold.
+ * (effectively, the "*KeyId"/"*KeyIds" naming convention) is confirmed to
+ * still hold.
  */
 const KEY_ID_FIELD_PATTERN = /(^keyId$|KeyId$)/i;
+const KEY_IDS_FIELD_PATTERN = /(^keyIds$|KeyIds$)/i;
 
 function walkForKeyIds(
     value: unknown,
@@ -300,6 +324,12 @@ function walkForKeyIds(
         const fieldPath = path ? `${path}.${field}` : field;
         if (typeof fieldValue === 'string' && fieldValue && KEY_ID_FIELD_PATTERN.test(field)) {
             onFound(fieldValue, fieldPath);
+        } else if (Array.isArray(fieldValue) && KEY_IDS_FIELD_PATTERN.test(field)) {
+            fieldValue.forEach((keyId, i) => {
+                if (typeof keyId === 'string' && keyId) {
+                    onFound(keyId, `${fieldPath}[${i}]`);
+                }
+            });
         } else if (fieldValue != null && typeof fieldValue === 'object') {
             walkForKeyIds(fieldValue, fieldPath, onFound, depth + 1);
         }
@@ -408,6 +438,10 @@ export interface CheckSigningKeysResult {
     excludedShadowKeyCount?: number;
     /** The excluded shadow keys themselves (id/name), so the exclusion can be audited rather than taken on faith. */
     excludedShadowKeys?: Array<{ id: string; name: string }>;
+    /** Number of generic (non-signing) Secret-type key entries excluded from the check. */
+    excludedSecretKeyCount?: number;
+    /** The excluded Secret-type entries themselves (id/name), so the exclusion can be audited rather than taken on faith. */
+    excludedSecretKeys?: Array<{ id: string; name: string }>;
     /** True if any evaluated key should cause a non-zero exit code, per the --strict policy (see isBlockingFailure). */
     hasBlockingFailures?: boolean;
 }
@@ -480,16 +514,31 @@ export async function executeCheckSigningKeys(options: {
         addSources(entityTypesResult, 'entityType', (r: any) => r.entityTypes);
 
         const usageIndex = buildKeyUsageIndex(sources);
-        const checkableKeys = keysResponse.response.keys.filter(k => !isOpenIdConnectShadowKey(k));
+        const checkableKeys = keysResponse.response.keys.filter(k => !isOpenIdConnectShadowKey(k) && !isNonSigningSecret(k));
         const excludedShadowKeys = keysResponse.response.keys
             .filter(k => isOpenIdConnectShadowKey(k))
             .map(k => ({id: k.id || 'unknown', name: k.name || 'Unnamed Key'}));
         const excludedShadowKeyCount = excludedShadowKeys.length;
+        const excludedSecretKeys = keysResponse.response.keys
+            .filter(k => isNonSigningSecret(k))
+            .map(k => ({id: k.id || 'unknown', name: k.name || 'Unnamed Key'}));
+        const excludedSecretKeyCount = excludedSecretKeys.length;
         const evaluations = checkableKeys.map(k => evaluateKey(k, usageIndex));
         const allCompliant = evaluations.every(e => isRelevantlyCompliant(e, suiteFilter));
         const hasBlockingFailures = evaluations.some(e => isBlockingFailure(e, suiteFilter, strict, usageScanIncomplete));
 
-        return {success: true, evaluations, suiteFilter, allCompliant, usageScanIncomplete, excludedShadowKeyCount, excludedShadowKeys, hasBlockingFailures};
+        return {
+            success: true,
+            evaluations,
+            suiteFilter,
+            allCompliant,
+            usageScanIncomplete,
+            excludedShadowKeyCount,
+            excludedShadowKeys,
+            excludedSecretKeyCount,
+            excludedSecretKeys,
+            hasBlockingFailures,
+        };
     } catch (e: unknown) {
         const message = e instanceof Error ? e.message : String(e);
         return {success: false, error: `Failed to retrieve keys: ${message}`};
@@ -524,7 +573,17 @@ const action = async function (options: {
             return;
         }
 
-        const {evaluations, suiteFilter, allCompliant = false, usageScanIncomplete = false, excludedShadowKeyCount = 0, excludedShadowKeys = [], hasBlockingFailures = false} = result;
+        const {
+            evaluations,
+            suiteFilter,
+            allCompliant = false,
+            usageScanIncomplete = false,
+            excludedShadowKeyCount = 0,
+            excludedShadowKeys = [],
+            excludedSecretKeyCount = 0,
+            excludedSecretKeys = [],
+            hasBlockingFailures = false,
+        } = result;
 
         if (jsonOutput) {
             const output: JsonOutput = {
@@ -532,6 +591,8 @@ const action = async function (options: {
                 keysChecked: evaluations.length,
                 excludedShadowKeyCount,
                 excludedShadowKeys,
+                excludedSecretKeyCount,
+                excludedSecretKeys,
                 suite: suiteFilter,
                 strict,
                 source: 'NSA Immediate Actions to Push Toward Post-Quantum (PP-26-4956, December 2026)',
@@ -552,6 +613,13 @@ const action = async function (options: {
             if (excludedShadowKeyCount > 0 && !quiet) {
                 console.log(chalk.gray(`Excluded ${excludedShadowKeyCount} FusionAuth-managed OpenID Connect shadow key(s) (not user-manageable; matched by name and HMAC type):`));
                 for (const excluded of excludedShadowKeys) {
+                    console.log(chalk.gray(`  - "${excluded.name}" (${excluded.id})`));
+                }
+            }
+
+            if (excludedSecretKeyCount > 0 && !quiet) {
+                console.log(chalk.gray(`Excluded ${excludedSecretKeyCount} generic Secret-type key(s) (not signing keys):`));
+                for (const excluded of excludedSecretKeys) {
                     console.log(chalk.gray(`  - "${excluded.name}" (${excluded.id})`));
                 }
             }
@@ -643,7 +711,13 @@ const action = async function (options: {
             // on every CNSA 1.0 non-compliant key regardless of usage. If the usage
             // scan itself was incomplete, every CNSA 1.0 non-compliant key is
             // treated as blocking too, since "not in use" can't be trusted.
-            process.exit(1);
+            //
+            // Set exitCode rather than calling process.exit(1) directly: stdout
+            // writes to a pipe are asynchronous on POSIX, so forcing an immediate
+            // exit here could truncate a large --json report before it fully
+            // drains, leaving consumers like `jq` with invalid JSON. Setting
+            // exitCode lets Node finish flushing output and exit on its own.
+            process.exitCode = 1;
         }
 
     } catch (e: unknown) {
