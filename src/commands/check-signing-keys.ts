@@ -74,6 +74,11 @@ const strictOption = new Option(
     'Also fail on CNSA 1.0 non-compliant keys that are not currently referenced by any tenant, application, identity provider, webhook, or entity type (by default, only in-use keys affect the exit code)'
 ).default(false);
 
+const quietOption = new Option(
+    '-q, --quiet',
+    'Only print non-compliant keys and the summary; suppress banner, compliant-key detail, and footer links. Ignored when --json is set.'
+).default(false);
+
 // -- Reference ---------------------------------------------------------------
 
 /**
@@ -322,6 +327,29 @@ export function isRelevantlyCompliant(evalResult: KeyEvaluation, suiteFilter: Cn
 }
 
 /**
+ * Whether a key should be printed in --quiet mode. Quiet mode's purpose is to
+ * hide noise, not signal: a compliant key is always hidden, and a non-compliant
+ * key is hidden too *unless* it's actually in use (referenced by a tenant,
+ * application, identity provider, webhook, or entity type) or --strict was
+ * passed. This mirrors isBlockingFailure's usage/--strict policy, but applies
+ * it directly to what's shown rather than to the exit code, and considers
+ * whichever suite(s) are in scope for --suite rather than only CNSA 1.0.
+ */
+export function shouldShowInQuietMode(evalResult: KeyEvaluation, suiteFilter: CnsaSuite | 'both', strict: boolean): boolean {
+    const nonCompliant = suiteFilter === 'CNSA 2.0'
+        ? !evalResult.cnsa2.compliant
+        : suiteFilter === 'CNSA 1.0'
+            ? !evalResult.cnsa1.compliant
+            : !evalResult.cnsa1.compliant || !evalResult.cnsa2.compliant;
+
+    if (!nonCompliant) {
+        return false;
+    }
+
+    return strict || evalResult.inUse;
+}
+
+/**
  * Determines whether a non-compliant key should count toward the command's
  * blocking/exit-code decision. CNSA 2.0 non-compliance is never blocking (see
  * evaluateCnsa2). CNSA 1.0 non-compliance only blocks when the key is actually
@@ -437,12 +465,15 @@ const action = async function (options: {
     suite?: string;
     json?: boolean;
     strict?: boolean;
+    quiet?: boolean;
 }) {
     logEvent('cli command check:signing-keys')
     const {host, json, strict = false} = options;
     const jsonOutput = json ?? false;
+    // --quiet only affects human-readable output; --json is already machine-consumable.
+    const quiet = (options.quiet ?? false) && !jsonOutput;
 
-    if (!jsonOutput) {
+    if (!jsonOutput && !quiet) {
         console.log(chalk.blue(`Checking signing keys on ${host} against NSA CNSA guidance...`));
         console.log(chalk.blue(`Reference: NSA "Immediate Actions to Push Toward Post-Quantum" (PP-26-4956)\n`));
     }
@@ -478,7 +509,7 @@ const action = async function (options: {
             };
             console.log(JSON.stringify(output, null, 2));
         } else {
-            if (excludedShadowKeyCount > 0) {
+            if (excludedShadowKeyCount > 0 && !quiet) {
                 console.log(chalk.gray(`Excluded ${excludedShadowKeyCount} FusionAuth-managed OpenID Connect shadow key(s) (not user-manageable).`));
             }
 
@@ -486,7 +517,9 @@ const action = async function (options: {
                 console.log(chalk.yellow('No signing keys found.'));
             }
 
-            for (const e of evaluations) {
+            const keysToPrint = quiet ? evaluations.filter(e => shouldShowInQuietMode(e, suiteFilter, strict)) : evaluations;
+
+            for (const e of keysToPrint) {
                 console.log(chalk.cyan(`\nKey: "${e.name}" (${e.id})`));
                 console.log(chalk.cyan(`  Algorithm: ${e.algorithm}${e.length != null ? `, Length: ${e.length} bits` : ''}`));
 
@@ -552,7 +585,9 @@ const action = async function (options: {
                 console.log(chalk.yellow('  Keys shown as "not referenced" may actually be in use — treat those results with caution.'));
             }
 
-            console.log(chalk.blue('\nFor more information, see the NSA advisory "Immediate Actions to Push Toward Post-Quantum" (PP-26-4956).'));
+            if (!quiet) {
+                console.log(chalk.blue('\nFor more information, see the NSA advisory "Immediate Actions to Push Toward Post-Quantum" (PP-26-4956).'));
+            }
         }
 
         if (hasBlockingFailures) {
@@ -581,4 +616,5 @@ export const checkSigningKeys = new Command('check:signing-keys')
     .addOption(suiteOption)
     .addOption(jsonOption)
     .addOption(strictOption)
+    .addOption(quietOption)
     .action(action);

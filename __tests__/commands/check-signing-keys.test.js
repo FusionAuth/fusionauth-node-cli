@@ -9,6 +9,7 @@ import {
   resolveSuiteFilter,
   isRelevantlyCompliant,
   isBlockingFailure,
+  shouldShowInQuietMode,
   buildKeyUsageIndex,
   isOpenIdConnectShadowKey,
 } from '../../src/commands/check-signing-keys.js'
@@ -164,6 +165,39 @@ describe('resolveSuiteFilter() / isRelevantlyCompliant()', () => {
     assert.equal(isRelevantlyCompliant(evalResult, 'CNSA 1.0'), true)
     assert.equal(isRelevantlyCompliant(evalResult, 'CNSA 2.0'), false)
     assert.equal(isRelevantlyCompliant(evalResult, 'both'), false)
+  })
+})
+
+describe('shouldShowInQuietMode()', () => {
+  const compliantUnused = { cnsa1: { compliant: true, reasons: [] }, cnsa2: { compliant: true, reasons: [] }, inUse: false }
+  const compliantInUse = { cnsa1: { compliant: true, reasons: [] }, cnsa2: { compliant: true, reasons: [] }, inUse: true }
+  const nonCompliantUnused = { cnsa1: { compliant: false, reasons: ['x'] }, cnsa2: { compliant: false, reasons: ['y'] }, inUse: false }
+  const nonCompliantInUse = { cnsa1: { compliant: false, reasons: ['x'] }, cnsa2: { compliant: false, reasons: ['y'] }, inUse: true }
+
+  test('a compliant key is always hidden, in use or not, strict or not', () => {
+    assert.equal(shouldShowInQuietMode(compliantUnused, 'both', false), false)
+    assert.equal(shouldShowInQuietMode(compliantInUse, 'both', false), false)
+    assert.equal(shouldShowInQuietMode(compliantInUse, 'both', true), false)
+  })
+
+  test('a non-compliant unused key is hidden by default', () => {
+    assert.equal(shouldShowInQuietMode(nonCompliantUnused, 'both', false), false)
+    assert.equal(shouldShowInQuietMode(nonCompliantUnused, 'CNSA 1.0', false), false)
+  })
+
+  test('a non-compliant unused key is shown when --strict is passed', () => {
+    assert.equal(shouldShowInQuietMode(nonCompliantUnused, 'both', true), true)
+  })
+
+  test('a non-compliant in-use key is always shown, regardless of --strict', () => {
+    assert.equal(shouldShowInQuietMode(nonCompliantInUse, 'both', false), true)
+    assert.equal(shouldShowInQuietMode(nonCompliantInUse, 'both', true), true)
+  })
+
+  test('only the requested suite(s) determine non-compliance', () => {
+    const cnsa1OnlyFailure = { cnsa1: { compliant: false, reasons: ['x'] }, cnsa2: { compliant: true, reasons: [] }, inUse: false }
+    assert.equal(shouldShowInQuietMode(cnsa1OnlyFailure, 'CNSA 2.0', false), false)
+    assert.equal(shouldShowInQuietMode(cnsa1OnlyFailure, 'CNSA 1.0', true), true)
   })
 })
 

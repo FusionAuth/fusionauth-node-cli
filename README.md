@@ -230,7 +230,19 @@ fusionauth check:signing-keys --key <api-key> --host <url> --json
 
 # Also fail on non-compliant keys that aren't currently in use
 fusionauth check:signing-keys --key <api-key> --host <url> --strict
+
+# Only print problem keys and the summary
+fusionauth check:signing-keys --key <api-key> --host <url> --quiet
 ```
+
+### Quiet Mode
+
+`-q`/`--quiet` trims the output down to what's actionable: it suppresses the banner, the "Excluded N shadow key(s)" note, and the educational footer link, and hides individual keys that aren't worth your attention:
+
+- A compliant key is always hidden.
+- A non-compliant key is hidden too, *unless* it's actually in use (referenced by a tenant, application, identity provider, webhook, or entity type) or `--strict` is passed — matching the same policy that decides the exit code (see "Exit Code and `--strict`" above).
+
+The final summary is always printed, even if every key was hidden. `--quiet` has no effect when `--json` is also set.
 
 ### What It Checks
 
