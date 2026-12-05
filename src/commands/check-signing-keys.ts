@@ -24,13 +24,27 @@ export interface KeyEvaluation {
     length: number | null;
     cnsa1: SuiteEvaluation;
     cnsa2: SuiteEvaluation;
+    usages: KeyUsage[];
+    inUse: boolean;
+}
+
+/** A single place a key ID was found referenced in another FusionAuth configuration object. */
+export interface KeyUsage {
+    entityType: 'tenant' | 'application' | 'identityProvider' | 'webhook' | 'entityType';
+    entityId: string;
+    entityName: string;
+    /** Dotted path to the field that referenced the key, e.g. "jwtConfiguration.accessTokenKeyId". */
+    field: string;
 }
 
 interface JsonOutput {
     compliant: boolean;
     keysChecked: number;
+    excludedShadowKeyCount: number;
     suite: CnsaSuite | 'both';
+    strict: boolean;
     source: string;
+    usageScanIncomplete: boolean;
     keys: Array<{
         id: string;
         name: string;
@@ -38,6 +52,8 @@ interface JsonOutput {
         length: number | null;
         cnsa1: SuiteEvaluation;
         cnsa2: SuiteEvaluation;
+        inUse: boolean;
+        usages: KeyUsage[];
     }>;
 }
 
@@ -51,6 +67,11 @@ const suiteOption = new Option(
 const jsonOption = new Option(
     '--json',
     'Output results as JSON'
+).default(false);
+
+const strictOption = new Option(
+    '--strict',
+    'Also fail on CNSA 1.0 non-compliant keys that are not currently referenced by any tenant, application, identity provider, webhook, or entity type (by default, only in-use keys affect the exit code)'
 ).default(false);
 
 // -- Reference ---------------------------------------------------------------
@@ -73,6 +94,20 @@ const CNSA1_APPROVED_EC_LENGTHS = [384, 521];
  * security margin.
  */
 const CNSA_MIN_HMAC_KEY_BITS = 256;
+
+/**
+ * FusionAuth auto-provisions one of these per tenant as infrastructure to support
+ * client-secret-based ID token signing per the OpenID Connect spec (the client
+ * secret itself is the HMAC key). They are not user-manageable — there's no way
+ * to rotate, resize, or delete them through normal key management — so they're
+ * excluded entirely from the compliance check rather than reported as findings
+ * the user can't act on.
+ */
+const OPENID_CONNECT_SHADOW_KEY_NAME_PATTERN = /OpenID Connect compliant HMAC using SHA-(256|384|512)$/i;
+
+export function isOpenIdConnectShadowKey(key: Key): boolean {
+    return OPENID_CONNECT_SHADOW_KEY_NAME_PATTERN.test(key.name ?? '');
+}
 
 // -- Evaluation --------------------------------------------------------------
 
@@ -188,9 +223,10 @@ export function evaluateCnsa2(algorithm: string | undefined, length: number | nu
     }
 }
 
-export function evaluateKey(key: Key): KeyEvaluation {
+export function evaluateKey(key: Key, usageIndex?: Map<string, KeyUsage[]>): KeyEvaluation {
     const algorithm = key.algorithm ?? 'None';
     const length = key.length ?? null;
+    const usages = (key.id && usageIndex?.get(key.id)) || [];
 
     return {
         key,
@@ -200,7 +236,77 @@ export function evaluateKey(key: Key): KeyEvaluation {
         length,
         cnsa1: evaluateCnsa1(algorithm, length),
         cnsa2: evaluateCnsa2(algorithm, length),
+        usages,
+        inUse: usages.length > 0,
     };
+}
+
+// -- Key usage detection -------------------------------------------------------
+
+/**
+ * Recursively walks a FusionAuth configuration object (tenant, application,
+ * identity provider, webhook, entity type, etc.) looking for fields that
+ * reference a signing/verification key by ID — any field named "keyId" or
+ * ending in "KeyId" (e.g. accessTokenKeyId, idTokenKeyId, signingKeyId,
+ * defaultVerificationKeyId, requestSigningKeyId, keyTransportEncryptionKeyId).
+ *
+ * This is a best-effort static scan: it covers every key reference field
+ * exposed by the FusionAuth TypeScript client at the time of writing, but new
+ * fields added in future FusionAuth versions won't be found until this list
+ * (effectively, the "*KeyId" naming convention) is confirmed to still hold.
+ */
+const KEY_ID_FIELD_PATTERN = /(^keyId$|KeyId$)/i;
+
+function walkForKeyIds(
+    value: unknown,
+    path: string,
+    onFound: (keyId: string, path: string) => void,
+    depth = 0
+): void {
+    if (value == null || typeof value !== 'object' || depth > 12) {
+        return;
+    }
+
+    if (Array.isArray(value)) {
+        value.forEach((item, i) => walkForKeyIds(item, `${path}[${i}]`, onFound, depth + 1));
+        return;
+    }
+
+    for (const [field, fieldValue] of Object.entries(value as Record<string, unknown>)) {
+        const fieldPath = path ? `${path}.${field}` : field;
+        if (typeof fieldValue === 'string' && fieldValue && KEY_ID_FIELD_PATTERN.test(field)) {
+            onFound(fieldValue, fieldPath);
+        } else if (fieldValue != null && typeof fieldValue === 'object') {
+            walkForKeyIds(fieldValue, fieldPath, onFound, depth + 1);
+        }
+    }
+}
+
+interface UsageSource {
+    entityType: KeyUsage['entityType'];
+    id: string;
+    name: string;
+    data: unknown;
+}
+
+/** Builds an index of keyId -> every place it was found referenced across the given entities. */
+export function buildKeyUsageIndex(sources: UsageSource[]): Map<string, KeyUsage[]> {
+    const index = new Map<string, KeyUsage[]>();
+
+    for (const source of sources) {
+        walkForKeyIds(source.data, '', (keyId, field) => {
+            const existing = index.get(keyId) ?? [];
+            existing.push({
+                entityType: source.entityType,
+                entityId: source.id,
+                entityName: source.name,
+                field,
+            });
+            index.set(keyId, existing);
+        });
+    }
+
+    return index;
 }
 
 // -- Suite filter helper -------------------------------------------------------
@@ -215,25 +321,48 @@ export function isRelevantlyCompliant(evalResult: KeyEvaluation, suiteFilter: Cn
     return evalResult.cnsa1.compliant && evalResult.cnsa2.compliant;
 }
 
+/**
+ * Determines whether a non-compliant key should count toward the command's
+ * blocking/exit-code decision. CNSA 2.0 non-compliance is never blocking (see
+ * evaluateCnsa2). CNSA 1.0 non-compliance only blocks when the key is actually
+ * in use, unless --strict is passed, in which case every non-compliant key
+ * blocks regardless of usage.
+ */
+export function isBlockingFailure(evalResult: KeyEvaluation, suiteFilter: CnsaSuite | 'both', strict: boolean): boolean {
+    if (suiteFilter === 'CNSA 2.0') return false;
+    if (evalResult.cnsa1.compliant) return false;
+    return strict || evalResult.inUse;
+}
+
 export interface CheckSigningKeysResult {
     success: boolean;
     error?: string;
     evaluations?: KeyEvaluation[];
     suiteFilter?: CnsaSuite | 'both';
     allCompliant?: boolean;
+    /** True if one or more usage-source lookups (tenants, applications, etc.) failed, so "not in use" results may be incomplete. */
+    usageScanIncomplete?: boolean;
+    /** Number of FusionAuth-managed OpenID Connect shadow keys excluded from the check (not user-manageable). */
+    excludedShadowKeyCount?: number;
+    /** True if any evaluated key should cause a non-zero exit code, per the --strict policy (see isBlockingFailure). */
+    hasBlockingFailures?: boolean;
 }
 
 /**
  * Retrieves every signing key from a FusionAuth instance and evaluates each one
- * against CNSA 1.0/2.0. Pure data retrieval + evaluation, with no console output
- * or process.exit, so it can be exercised directly in tests.
+ * against CNSA 1.0/2.0. Also retrieves tenants, applications, identity providers,
+ * webhooks, and entity types to determine whether each key is actively referenced
+ * anywhere, so "flagged" doesn't get confused with "actually in use". Pure data
+ * retrieval + evaluation, with no console output or process.exit, so it can be
+ * exercised directly in tests.
  */
 export async function executeCheckSigningKeys(options: {
     key: string;
     host: string;
     suite?: string;
+    strict?: boolean;
 }): Promise<CheckSigningKeysResult> {
-    const {key: apiKey, host, suite} = options;
+    const {key: apiKey, host, suite, strict = false} = options;
     const suiteFilter = resolveSuiteFilter(suite);
 
     const client = new FusionAuthClient(apiKey, host);
@@ -245,10 +374,55 @@ export async function executeCheckSigningKeys(options: {
             return {success: false, error: 'Failed to retrieve keys.'};
         }
 
-        const evaluations = keysResponse.response.keys.map(evaluateKey);
-        const allCompliant = evaluations.every(e => isRelevantlyCompliant(e, suiteFilter));
+        // Usage lookups are best-effort: an API key without permission to one of
+        // these resources shouldn't prevent the compliance check itself from
+        // running, it just means usage detection may be incomplete.
+        const [tenantsResult, applicationsResult, identityProvidersResult, webhooksResult, entityTypesResult] =
+            await Promise.allSettled([
+                client.retrieveTenants(),
+                client.retrieveApplications(),
+                client.retrieveIdentityProviders(),
+                client.retrieveWebhooks(),
+                client.retrieveEntityTypes(),
+            ]);
 
-        return {success: true, evaluations, suiteFilter, allCompliant};
+        const sources: UsageSource[] = [];
+        let usageScanIncomplete = false;
+
+        const addSources = <T>(
+            result: PromiseSettledResult<{ wasSuccessful(): boolean; response: T } | any>,
+            entityType: KeyUsage['entityType'],
+            getItems: (response: T) => Array<{ id?: string; name?: string; description?: string }> | undefined
+        ) => {
+            if (result.status !== 'fulfilled' || !result.value.wasSuccessful()) {
+                usageScanIncomplete = true;
+                return;
+            }
+            const items = getItems(result.value.response) || [];
+            for (const item of items) {
+                sources.push({
+                    entityType,
+                    id: item.id || 'unknown',
+                    name: item.name || item.description || 'Unnamed',
+                    data: item,
+                });
+            }
+        };
+
+        addSources(tenantsResult, 'tenant', (r: any) => r.tenants);
+        addSources(applicationsResult, 'application', (r: any) => r.applications);
+        addSources(identityProvidersResult, 'identityProvider', (r: any) => r.identityProviders);
+        addSources(webhooksResult, 'webhook', (r: any) => r.webhooks);
+        addSources(entityTypesResult, 'entityType', (r: any) => r.entityTypes);
+
+        const usageIndex = buildKeyUsageIndex(sources);
+        const checkableKeys = keysResponse.response.keys.filter(k => !isOpenIdConnectShadowKey(k));
+        const excludedShadowKeyCount = keysResponse.response.keys.length - checkableKeys.length;
+        const evaluations = checkableKeys.map(k => evaluateKey(k, usageIndex));
+        const allCompliant = evaluations.every(e => isRelevantlyCompliant(e, suiteFilter));
+        const hasBlockingFailures = evaluations.some(e => isBlockingFailure(e, suiteFilter, strict));
+
+        return {success: true, evaluations, suiteFilter, allCompliant, usageScanIncomplete, excludedShadowKeyCount, hasBlockingFailures};
     } catch (e: unknown) {
         const message = e instanceof Error ? e.message : String(e);
         return {success: false, error: `Failed to retrieve keys: ${message}`};
@@ -262,9 +436,10 @@ const action = async function (options: {
     host: string;
     suite?: string;
     json?: boolean;
+    strict?: boolean;
 }) {
     logEvent('cli command check:signing-keys')
-    const {host, json} = options;
+    const {host, json, strict = false} = options;
     const jsonOutput = json ?? false;
 
     if (!jsonOutput) {
@@ -279,14 +454,17 @@ const action = async function (options: {
             return;
         }
 
-        const {evaluations, suiteFilter, allCompliant = false} = result;
+        const {evaluations, suiteFilter, allCompliant = false, usageScanIncomplete = false, excludedShadowKeyCount = 0, hasBlockingFailures = false} = result;
 
         if (jsonOutput) {
             const output: JsonOutput = {
                 compliant: allCompliant,
                 keysChecked: evaluations.length,
+                excludedShadowKeyCount,
                 suite: suiteFilter,
+                strict,
                 source: 'NSA Immediate Actions to Push Toward Post-Quantum (PP-26-4956, December 2026)',
+                usageScanIncomplete,
                 keys: evaluations.map(e => ({
                     id: e.id,
                     name: e.name,
@@ -294,10 +472,16 @@ const action = async function (options: {
                     length: e.length,
                     cnsa1: e.cnsa1,
                     cnsa2: e.cnsa2,
+                    inUse: e.inUse,
+                    usages: e.usages,
                 })),
             };
             console.log(JSON.stringify(output, null, 2));
         } else {
+            if (excludedShadowKeyCount > 0) {
+                console.log(chalk.gray(`Excluded ${excludedShadowKeyCount} FusionAuth-managed OpenID Connect shadow key(s) (not user-manageable).`));
+            }
+
             if (evaluations.length === 0) {
                 console.log(chalk.yellow('No signing keys found.'));
             }
@@ -306,6 +490,15 @@ const action = async function (options: {
                 console.log(chalk.cyan(`\nKey: "${e.name}" (${e.id})`));
                 console.log(chalk.cyan(`  Algorithm: ${e.algorithm}${e.length != null ? `, Length: ${e.length} bits` : ''}`));
 
+                if (e.inUse) {
+                    console.log(chalk.cyan(`  In use by:`));
+                    for (const usage of e.usages) {
+                        console.log(chalk.cyan(`    - ${usage.entityType} "${usage.entityName}" (${usage.entityId}): ${usage.field}`));
+                    }
+                } else {
+                    console.log(chalk.gray(`  Not referenced by any tenant, application, identity provider, webhook, or entity type${usageScanIncomplete ? ' (usage scan incomplete — see note below)' : ''}`));
+                }
+
                 if (suiteFilter === 'CNSA 1.0' || suiteFilter === 'both') {
                     if (e.cnsa1.compliant) {
                         console.log(chalk.green(`  ✓ CNSA 1.0 compliant`));
@@ -313,6 +506,9 @@ const action = async function (options: {
                         console.log(chalk.red(`  ✗ CNSA 1.0 non-compliant`));
                         for (const reason of e.cnsa1.reasons) {
                             console.log(chalk.red(`    - ${reason}`));
+                        }
+                        if (!strict && !e.inUse) {
+                            console.log(chalk.gray(`    (not currently in use — won't fail the command unless --strict is passed)`));
                         }
                     }
                 }
@@ -331,30 +527,43 @@ const action = async function (options: {
 
             console.log(chalk.blue('\n=== Signing Key CNSA Compliance Summary ===\n'));
             const cnsa1FailCount = evaluations.filter(e => !e.cnsa1.compliant).length;
+            const cnsa1InUseFailCount = evaluations.filter(e => !e.cnsa1.compliant && e.inUse).length;
             const cnsa2FailCount = evaluations.filter(e => !e.cnsa2.compliant).length;
+            const unusedCount = evaluations.filter(e => !e.inUse).length;
 
             if (suiteFilter === 'CNSA 1.0' || suiteFilter === 'both') {
                 console.log(cnsa1FailCount === 0
                     ? chalk.green(`✓ CNSA 1.0: All ${evaluations.length} key(s) compliant`)
                     : chalk.red(`✗ CNSA 1.0: ${cnsa1FailCount}/${evaluations.length} key(s) non-compliant`));
+
+                if (!strict && cnsa1FailCount > 0 && cnsa1InUseFailCount < cnsa1FailCount) {
+                    console.log(chalk.gray(`  (${cnsa1FailCount - cnsa1InUseFailCount} of those are unused and won't fail the command; pass --strict to include them)`));
+                }
             }
             if (suiteFilter === 'CNSA 2.0' || suiteFilter === 'both') {
                 console.log(cnsa2FailCount === 0
                     ? chalk.green(`✓ CNSA 2.0: All ${evaluations.length} key(s) compliant`)
                     : chalk.yellow(`⚠ CNSA 2.0: ${cnsa2FailCount}/${evaluations.length} key(s) non-compliant (post-quantum migration not yet complete)`));
             }
+            console.log(chalk.cyan(`ℹ Usage: ${evaluations.length - unusedCount}/${evaluations.length} key(s) actively referenced by a tenant, application, identity provider, webhook, or entity type`));
+
+            if (usageScanIncomplete) {
+                console.log(chalk.yellow('\n⚠ Usage scan incomplete: the API key lacked permission to read one or more of tenants, applications, identity providers, webhooks, or entity types.'));
+                console.log(chalk.yellow('  Keys shown as "not referenced" may actually be in use — treat those results with caution.'));
+            }
 
             console.log(chalk.blue('\nFor more information, see the NSA advisory "Immediate Actions to Push Toward Post-Quantum" (PP-26-4956).'));
         }
 
-        if (!allCompliant && (suiteFilter === 'CNSA 1.0' || suiteFilter === 'both')) {
-            // Only CNSA 1.0 failures are treated as a hard failure exit code — CNSA 2.0
-            // non-compliance is expected for virtually all deployments today, since
-            // FusionAuth does not yet issue post-quantum (ML-DSA) keys.
-            const cnsa1Failures = evaluations.some(e => !e.cnsa1.compliant);
-            if (cnsa1Failures) {
-                process.exit(1);
-            }
+        if (hasBlockingFailures) {
+            // By default, only CNSA 1.0 failures on keys that are actually in use
+            // (referenced by a tenant, application, identity provider, webhook, or
+            // entity type) are treated as a hard failure exit code. An unused
+            // non-compliant key poses no real risk since it isn't signing anything.
+            // CNSA 2.0 non-compliance is never a hard failure, since FusionAuth
+            // doesn't yet issue post-quantum (ML-DSA) keys. Pass --strict to fail
+            // on every CNSA 1.0 non-compliant key regardless of usage.
+            process.exit(1);
         }
 
     } catch (e: unknown) {
@@ -371,4 +580,5 @@ export const checkSigningKeys = new Command('check:signing-keys')
     .addOption(hostOption)
     .addOption(suiteOption)
     .addOption(jsonOption)
+    .addOption(strictOption)
     .action(action);

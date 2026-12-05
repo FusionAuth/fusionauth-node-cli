@@ -8,6 +8,9 @@ import {
   executeCheckSigningKeys,
   resolveSuiteFilter,
   isRelevantlyCompliant,
+  isBlockingFailure,
+  buildKeyUsageIndex,
+  isOpenIdConnectShadowKey,
 } from '../../src/commands/check-signing-keys.js'
 
 beforeEach(() => {
@@ -21,6 +24,15 @@ afterEach(() => {
 
 const FA_HOST = 'http://localhost:9011'
 const API_KEY = 'test-api-key'
+
+/** Mocks the usage-source lookups (tenants, applications, identity providers, webhooks, entity types) with empty results. */
+function mockEmptyUsageSources() {
+  nock(FA_HOST).get('/api/tenant').reply(200, { tenants: [] })
+  nock(FA_HOST).get('/api/application').reply(200, { applications: [] })
+  nock(FA_HOST).get('/api/identity-provider').reply(200, { identityProviders: [] })
+  nock(FA_HOST).get('/api/webhook').reply(200, { webhooks: [] })
+  nock(FA_HOST).get('/api/entity/type').reply(200, { entityTypes: [] })
+}
 
 describe('evaluateCnsa1()', () => {
   test('ES384 with 384-bit P-384 curve is compliant', () => {
@@ -155,6 +167,55 @@ describe('resolveSuiteFilter() / isRelevantlyCompliant()', () => {
   })
 })
 
+describe('isBlockingFailure()', () => {
+  const nonCompliantUnused = { cnsa1: { compliant: false, reasons: ['x'] }, cnsa2: { compliant: false, reasons: [] }, inUse: false }
+  const nonCompliantInUse = { cnsa1: { compliant: false, reasons: ['x'] }, cnsa2: { compliant: false, reasons: [] }, inUse: true }
+  const compliantInUse = { cnsa1: { compliant: true, reasons: [] }, cnsa2: { compliant: false, reasons: [] }, inUse: true }
+
+  test('a non-compliant unused key does not block by default', () => {
+    assert.equal(isBlockingFailure(nonCompliantUnused, 'CNSA 1.0', false), false)
+    assert.equal(isBlockingFailure(nonCompliantUnused, 'both', false), false)
+  })
+
+  test('a non-compliant unused key blocks when --strict is passed', () => {
+    assert.equal(isBlockingFailure(nonCompliantUnused, 'CNSA 1.0', true), true)
+    assert.equal(isBlockingFailure(nonCompliantUnused, 'both', true), true)
+  })
+
+  test('a non-compliant in-use key always blocks', () => {
+    assert.equal(isBlockingFailure(nonCompliantInUse, 'CNSA 1.0', false), true)
+    assert.equal(isBlockingFailure(nonCompliantInUse, 'CNSA 1.0', true), true)
+  })
+
+  test('a compliant key never blocks', () => {
+    assert.equal(isBlockingFailure(compliantInUse, 'CNSA 1.0', false), false)
+    assert.equal(isBlockingFailure(compliantInUse, 'CNSA 1.0', true), false)
+  })
+
+  test('CNSA 2.0 never blocks, regardless of usage or strict', () => {
+    assert.equal(isBlockingFailure(nonCompliantInUse, 'CNSA 2.0', false), false)
+    assert.equal(isBlockingFailure(nonCompliantInUse, 'CNSA 2.0', true), false)
+  })
+})
+
+describe('isOpenIdConnectShadowKey()', () => {
+  test('matches the three per-tenant OpenID Connect shadow key names', () => {
+    assert.equal(isOpenIdConnectShadowKey({ name: 'OpenID Connect compliant HMAC using SHA-256' }), true)
+    assert.equal(isOpenIdConnectShadowKey({ name: 'OpenID Connect compliant HMAC using SHA-384' }), true)
+    assert.equal(isOpenIdConnectShadowKey({ name: 'OpenID Connect compliant HMAC using SHA-512' }), true)
+  })
+
+  test('matches tenant-prefixed variants (e.g. Tenant Manager)', () => {
+    assert.equal(isOpenIdConnectShadowKey({ name: 'Tenant manager OpenID Connect compliant HMAC using SHA-256' }), true)
+  })
+
+  test('does not match unrelated or user-created keys', () => {
+    assert.equal(isOpenIdConnectShadowKey({ name: 'Default signing key' }), false)
+    assert.equal(isOpenIdConnectShadowKey({ name: 'My custom HMAC key' }), false)
+    assert.equal(isOpenIdConnectShadowKey({}), false)
+  })
+})
+
 describe('executeCheckSigningKeys()', () => {
   test('returns evaluations for every key retrieved', async () => {
     nock(FA_HOST)
@@ -165,12 +226,35 @@ describe('executeCheckSigningKeys()', () => {
           { id: 'key-2', name: 'Weak EC', algorithm: 'ES256', length: 256 },
         ],
       })
+    mockEmptyUsageSources()
 
     const result = await executeCheckSigningKeys({ key: API_KEY, host: FA_HOST })
     assert.equal(result.success, true)
     assert.equal(result.evaluations.length, 2)
     assert.equal(result.suiteFilter, 'both')
     assert.equal(result.allCompliant, false)
+    assert.equal(result.usageScanIncomplete, false)
+    assert.equal(result.evaluations[0].inUse, false)
+  })
+
+  test('excludes FusionAuth-managed OpenID Connect shadow keys from evaluation', async () => {
+    nock(FA_HOST)
+      .get('/api/key')
+      .reply(200, {
+        keys: [
+          { id: 'key-1', name: 'Good RSA', algorithm: 'RS384', length: 4096 },
+          { id: 'shadow-256', name: 'OpenID Connect compliant HMAC using SHA-256', algorithm: 'HS256' },
+          { id: 'shadow-384', name: 'OpenID Connect compliant HMAC using SHA-384', algorithm: 'HS384' },
+          { id: 'shadow-512', name: 'OpenID Connect compliant HMAC using SHA-512', algorithm: 'HS512' },
+          { id: 'shadow-tm-256', name: 'Tenant manager OpenID Connect compliant HMAC using SHA-256', algorithm: 'HS256' },
+        ],
+      })
+    mockEmptyUsageSources()
+
+    const result = await executeCheckSigningKeys({ key: API_KEY, host: FA_HOST })
+    assert.equal(result.evaluations.length, 1)
+    assert.equal(result.evaluations[0].id, 'key-1')
+    assert.equal(result.excludedShadowKeyCount, 4)
   })
 
   test('allCompliant is true when every key passes the requested suite', async () => {
@@ -179,6 +263,7 @@ describe('executeCheckSigningKeys()', () => {
       .reply(200, {
         keys: [{ id: 'key-1', name: 'Good RSA', algorithm: 'RS384', length: 4096 }],
       })
+    mockEmptyUsageSources()
 
     const result = await executeCheckSigningKeys({ key: API_KEY, host: FA_HOST, suite: '1.0' })
     assert.equal(result.allCompliant, true)
@@ -192,5 +277,132 @@ describe('executeCheckSigningKeys()', () => {
     const result = await executeCheckSigningKeys({ key: API_KEY, host: FA_HOST })
     assert.equal(result.success, false)
     assert.ok(result.error)
+  })
+
+  test('marks a key as in-use when referenced by a tenant jwtConfiguration', async () => {
+    nock(FA_HOST)
+      .get('/api/key')
+      .reply(200, {
+        keys: [{ id: 'key-1', name: 'My Key', algorithm: 'RS384', length: 4096 }],
+      })
+    nock(FA_HOST)
+      .get('/api/tenant')
+      .reply(200, {
+        tenants: [{
+          id: 'tenant-1',
+          name: 'Default',
+          jwtConfiguration: { accessTokenKeyId: 'key-1', idTokenKeyId: 'key-1' },
+        }],
+      })
+    nock(FA_HOST).get('/api/application').reply(200, { applications: [] })
+    nock(FA_HOST).get('/api/identity-provider').reply(200, { identityProviders: [] })
+    nock(FA_HOST).get('/api/webhook').reply(200, { webhooks: [] })
+    nock(FA_HOST).get('/api/entity/type').reply(200, { entityTypes: [] })
+
+    const result = await executeCheckSigningKeys({ key: API_KEY, host: FA_HOST })
+    assert.equal(result.evaluations[0].inUse, true)
+    assert.equal(result.evaluations[0].usages.length, 2)
+    assert.equal(result.evaluations[0].usages[0].entityType, 'tenant')
+    assert.equal(result.evaluations[0].usages[0].entityName, 'Default')
+  })
+
+  test('marks usageScanIncomplete when a usage-source lookup fails', async () => {
+    nock(FA_HOST)
+      .get('/api/key')
+      .reply(200, {
+        keys: [{ id: 'key-1', name: 'My Key', algorithm: 'RS384', length: 4096 }],
+      })
+    nock(FA_HOST).get('/api/tenant').reply(500, {})
+    nock(FA_HOST).get('/api/application').reply(200, { applications: [] })
+    nock(FA_HOST).get('/api/identity-provider').reply(200, { identityProviders: [] })
+    nock(FA_HOST).get('/api/webhook').reply(200, { webhooks: [] })
+    nock(FA_HOST).get('/api/entity/type').reply(200, { entityTypes: [] })
+
+    const result = await executeCheckSigningKeys({ key: API_KEY, host: FA_HOST })
+    assert.equal(result.success, true)
+    assert.equal(result.usageScanIncomplete, true)
+  })
+
+  test('hasBlockingFailures is false when a non-compliant key is unused and --strict is not passed', async () => {
+    nock(FA_HOST)
+      .get('/api/key')
+      .reply(200, {
+        keys: [{ id: 'key-1', name: 'Weak EC', algorithm: 'ES256', length: 256 }],
+      })
+    mockEmptyUsageSources()
+
+    const result = await executeCheckSigningKeys({ key: API_KEY, host: FA_HOST })
+    assert.equal(result.allCompliant, false)
+    assert.equal(result.hasBlockingFailures, false)
+  })
+
+  test('hasBlockingFailures is true when a non-compliant key is unused but --strict is passed', async () => {
+    nock(FA_HOST)
+      .get('/api/key')
+      .reply(200, {
+        keys: [{ id: 'key-1', name: 'Weak EC', algorithm: 'ES256', length: 256 }],
+      })
+    mockEmptyUsageSources()
+
+    const result = await executeCheckSigningKeys({ key: API_KEY, host: FA_HOST, strict: true })
+    assert.equal(result.hasBlockingFailures, true)
+  })
+
+  test('hasBlockingFailures is true when a non-compliant key is in use, even without --strict', async () => {
+    nock(FA_HOST)
+      .get('/api/key')
+      .reply(200, {
+        keys: [{ id: 'key-1', name: 'Weak EC', algorithm: 'ES256', length: 256 }],
+      })
+    nock(FA_HOST)
+      .get('/api/tenant')
+      .reply(200, {
+        tenants: [{ id: 'tenant-1', name: 'Default', jwtConfiguration: { accessTokenKeyId: 'key-1' } }],
+      })
+    nock(FA_HOST).get('/api/application').reply(200, { applications: [] })
+    nock(FA_HOST).get('/api/identity-provider').reply(200, { identityProviders: [] })
+    nock(FA_HOST).get('/api/webhook').reply(200, { webhooks: [] })
+    nock(FA_HOST).get('/api/entity/type').reply(200, { entityTypes: [] })
+
+    const result = await executeCheckSigningKeys({ key: API_KEY, host: FA_HOST })
+    assert.equal(result.hasBlockingFailures, true)
+  })
+})
+
+describe('buildKeyUsageIndex()', () => {
+  test('finds nested key references across different entity types', () => {
+    const index = buildKeyUsageIndex([
+      {
+        entityType: 'application',
+        id: 'app-1',
+        name: 'My App',
+        data: {
+          jwtConfiguration: { accessTokenKeyId: 'key-1' },
+          samlv2Configuration: {
+            keyId: 'key-2',
+            logout: { defaultVerificationKeyId: 'key-3' },
+          },
+        },
+      },
+      {
+        entityType: 'webhook',
+        id: 'wh-1',
+        name: 'My Webhook',
+        data: { signatureConfiguration: { signingKeyId: 'key-1' } },
+      },
+    ])
+
+    assert.equal(index.get('key-1').length, 2)
+    assert.equal(index.get('key-2').length, 1)
+    assert.equal(index.get('key-3').length, 1)
+    assert.equal(index.get('key-3')[0].field, 'samlv2Configuration.logout.defaultVerificationKeyId')
+    assert.equal(index.get('nonexistent'), undefined)
+  })
+
+  test('ignores fields that do not end in KeyId', () => {
+    const index = buildKeyUsageIndex([
+      { entityType: 'tenant', id: 't-1', name: 'T', data: { id: 'key-1', name: 'not a key reference' } },
+    ])
+    assert.equal(index.size, 0)
   })
 })

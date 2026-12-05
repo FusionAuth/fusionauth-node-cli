@@ -227,20 +227,41 @@ fusionauth check:signing-keys --key <api-key> --host <url> --suite 2.0
 
 # Output as JSON
 fusionauth check:signing-keys --key <api-key> --host <url> --json
+
+# Also fail on non-compliant keys that aren't currently in use
+fusionauth check:signing-keys --key <api-key> --host <url> --strict
 ```
 
 ### What It Checks
 
 For each key, both its **algorithm** and **key/curve length** are evaluated:
 
-**CNSA 1.0** (causes exit 1 if any key fails):
+**CNSA 1.0** (causes exit 1 for in-use keys that fail; see "Exit Code and `--strict`" below):
 - ECDSA using curve P-384 (ES384, 384-bit) or P-521 (ES512, 521-bit)
 - RSA (RS256/RS384/RS512) with a modulus of at least 3072 bits
 - HMAC (HS384/HS512) with a key of at least 256 bits — HMAC is a symmetric algorithm and is not vulnerable to Shor's algorithm (which breaks RSA/ECDSA), only to Grover's algorithm, which at most halves its effective security bits. A 256-bit HMAC key retains the post-quantum security margin of AES-256.
 - Everything else — ES256 (P-256), HS256 (its underlying SHA-256 hash is below CNSA's SHA-384 minimum), EdDSA (Ed25519), RSA/EC/HMAC keys that don't meet the minimum length, and keys with no recognized algorithm — is flagged as non-compliant
 
-**CNSA 2.0** (informational — does not cause exit 1):
+**CNSA 2.0** (informational — never causes exit 1):
 - Requires ML-DSA-87 (post-quantum) for asymmetric digital signatures. Since FusionAuth does not currently issue post-quantum keys, every ECDSA/RSA/EdDSA key is reported as CNSA 2.0 non-compliant today; this is expected and tracks the industry-wide PQC migration, not a FusionAuth defect.
 - HMAC (HS384/HS512) with a key of at least 256 bits is treated as compliant, for the same reason as under CNSA 1.0 — it's a symmetric algorithm, outside Shor's algorithm's reach, and NSA's CNSA 2.0 FAQ confirms SHA-384/SHA-512 remain approved hashes.
+
+### Exit Code and `--strict`
+
+By default, a non-compliant CNSA 1.0 key only causes a non-zero exit code if it's actually referenced somewhere (a tenant/application's `jwtConfiguration`, an identity provider, a webhook, or an entity type — see "Key Usage Detection" below). An unused non-compliant key is still reported, but doesn't fail the command, since it isn't signing anything and poses no real exposure.
+
+Pass `--strict` to fail on every CNSA 1.0 non-compliant key, regardless of whether it's in use. CNSA 2.0 non-compliance never affects the exit code, with or without `--strict`, since no FusionAuth key can pass it today (see above).
+
+### Excluded Keys
+
+FusionAuth auto-provisions one "OpenID Connect compliant HMAC using SHA-256/384/512" key per tenant (and one per tenant-scoped application like Tenant Manager) as infrastructure for client-secret-based ID token signing per the OIDC spec. These keys aren't user-manageable — they can't be rotated, resized, or deleted through normal key management — so they're excluded from the check entirely rather than reported as findings you can't act on.
+
+### Key Usage Detection
+
+For each key, the command also reports whether it's actually referenced anywhere on the instance — a tenant or application's `jwtConfiguration` (access/ID token signing), an identity provider, a webhook's signature configuration, or an entity type — versus just sitting unused. This distinguishes "flagged and actively signing tokens" from "flagged but it's an unused default key with no real exposure."
+
+Usage detection works by scanning tenants, applications, identity providers, webhooks, and entity types for any field that references a key by ID (e.g. `accessTokenKeyId`, `idTokenKeyId`, `signingKeyId`, `defaultVerificationKeyId`). It's a best-effort static scan of known field names, not a guarantee — if the API key used doesn't have permission to read one of those resource types, the result notes that the usage scan is incomplete, and "not referenced" results should be treated with caution.
+
+Note that FusionAuth's Key API does not always return a `length` for HMAC keys (the secret itself isn't returned by default), which is why some HMAC keys may show up as "length is unknown" even when they're in active use.
 
 For more information, see the NSA advisory ["Immediate Actions to Push Toward Post-Quantum"](https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF) (PP-26-4956).
