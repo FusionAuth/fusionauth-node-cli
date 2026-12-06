@@ -38,6 +38,8 @@ Currently, the CLI supports the following commands:
   - `fusionauth check:common-config` - Checks to make sure common configuration settings are set.
 - OAuth 2.1 compliance check
   - `fusionauth check:oauth-2-1` - Checks FusionAuth configuration for OAuth 2.1 compliance.
+- Signing key CNSA (post-quantum) compliance check
+  - `fusionauth check:signing-keys` - Checks all FusionAuth signing keys against NSA CNSA 1.0/2.0 guidance.
 - Applications (beta)
   - `fusionauth application:create --name <name> --profile <spa|native|webapp> --redirect-uri <uri...> [--authorized-origin-url <url...>]` - Create an application in one of a few pre-defined, standard security profiles (spa, native, or webapp), automatically configuring the associated OAuth/JWT settings (and CORS headers, for spa — native apps don't go through a browser's CORS enforcement, so this is skipped for native). `--authorized-origin-url` is required if the app will make cross-origin requests from the browser, since enabling CORS alone doesn't allow any origin through — the origin still needs to be added to the system's CORS allowlist.
   - `fusionauth application:create [--name <name>] --data <json|@file.json>` - Create an application from a full custom JSON configuration, for cases the standard profiles don't cover. The JSON's own `name` field is used unless `--name` is explicitly passed, in which case it overrides the JSON.
@@ -208,3 +210,78 @@ For more information:
 - [OAuth 2.1 Specification (draft-ietf-oauth-v2-1-15)](https://datatracker.ietf.org/doc/html/draft-ietf-oauth-v2-1-15)
 - [FusionAuth OAuth Configuration](https://fusionauth.io/docs/apis/applications)
 - [FusionAuth Tenant Configuration](https://fusionauth.io/docs/apis/tenants)
+
+## Signing Key CNSA (Post-Quantum) Compliance
+
+The `check:signing-keys` command retrieves every signing key configured on a FusionAuth instance and checks its algorithm and key length against the NSA's CNSA 1.0 and CNSA 2.0 approved algorithm guidance, as summarized in the advisory ["Immediate Actions to Push Toward Post-Quantum"](https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF) (PP-26-4956).
+
+### Usage
+
+```bash
+# Check all signing keys against both CNSA 1.0 and CNSA 2.0
+fusionauth check:signing-keys --key <api-key> --host <url>
+
+# Check against a single suite
+fusionauth check:signing-keys --key <api-key> --host <url> --suite 1.0
+fusionauth check:signing-keys --key <api-key> --host <url> --suite 2.0
+
+# Output as JSON
+fusionauth check:signing-keys --key <api-key> --host <url> --json
+
+# Also fail on non-compliant keys that aren't currently in use
+fusionauth check:signing-keys --key <api-key> --host <url> --strict
+
+# Only print problem keys and the summary
+fusionauth check:signing-keys --key <api-key> --host <url> --quiet
+```
+
+### Quiet Mode
+
+`-q`/`--quiet` trims the output down to what's actionable: it suppresses the banner, the "Excluded N shadow key(s)" note, and the educational footer link, and hides individual keys that aren't worth your attention:
+
+- A compliant key is always hidden.
+- A non-compliant key is hidden too, *unless* it's actually in use (referenced by a tenant, application, identity provider, webhook, or entity type) or `--strict` is passed — matching the same policy that decides the exit code (see "Exit Code and `--strict`" above).
+
+The final summary is always printed, even if every key was hidden. `--quiet` has no effect when `--json` is also set.
+
+### What It Checks
+
+For each key, both its **algorithm** and **key/curve length** are evaluated:
+
+**CNSA 1.0** (causes exit 1 for in-use keys that fail; see "Exit Code and `--strict`" below):
+- ECDSA using curve P-384 (ES384, 384-bit) or P-521 (ES512, 521-bit) — each checked against its own required curve size, not either/or
+- RSA with SHA-384/SHA-512 (RS384/RS512) and a modulus of at least 3072 bits
+- HMAC (HS384/HS512) with a key of at least 256 bits — HMAC is a symmetric algorithm and is not vulnerable to Shor's algorithm (which breaks RSA/ECDSA), only to Grover's algorithm, which at most halves its effective security bits. A 256-bit HMAC key retains the post-quantum security margin of AES-256.
+- Everything else — ES256 (P-256), RS256 and HS256 (their underlying SHA-256 hash is below CNSA's SHA-384 minimum, regardless of modulus/key size — see the note on HS256 below), EdDSA (Ed25519), RSA/EC/HMAC keys that don't meet the minimum length, and keys with no recognized algorithm — is flagged as non-compliant
+
+**CNSA 2.0** (informational — never causes exit 1):
+- Requires ML-DSA-87 (post-quantum) for asymmetric digital signatures. Since FusionAuth does not currently issue post-quantum keys, every ECDSA/RSA/EdDSA key is reported as CNSA 2.0 non-compliant today; this is expected and tracks the industry-wide PQC migration, not a FusionAuth defect.
+- HMAC (HS384/HS512) with a key of at least 256 bits is treated as compliant, for the same reason as under CNSA 1.0 — it's a symmetric algorithm, outside Shor's algorithm's reach, and NSA's CNSA 2.0 FAQ confirms SHA-384/SHA-512 remain approved hashes.
+
+A note on HS256: it's flagged non-compliant under both suites because CNSA's published SHA-384 hash minimum applies to "all hashing use" with no stated HMAC exception — this tool follows that literally. It's worth being precise about *why*, though: HMAC's forgery-resistance depends on the underlying hash behaving as a secure PRF, not on its collision resistance, so SHA-256's comparatively weaker collision margin (the reason CNSA requires SHA-384+ for signatures and general hashing) doesn't carry over to HMAC the same way. A 256-bit HMAC-SHA256 key still gives ~128-bit forgery resistance against a quantum adversary. This tool still reports HS256 as non-compliant, since its job is to check against the published standard as written rather than substitute its own cryptanalysis — but the failure reflects a literal reading of the document, not a claim that HS256 is broken.
+
+### Exit Code and `--strict`
+
+By default, a non-compliant CNSA 1.0 key only causes a non-zero exit code if it's actually referenced somewhere (a tenant/application's `jwtConfiguration`, an identity provider, a webhook, or an entity type — see "Key Usage Detection" below). An unused non-compliant key is still reported, but doesn't fail the command, since it isn't signing anything and poses no real exposure.
+
+Pass `--strict` to fail on every CNSA 1.0 non-compliant key, regardless of whether it's in use. CNSA 2.0 non-compliance never affects the exit code, with or without `--strict`, since no FusionAuth key can pass it today (see above).
+
+If the usage scan itself couldn't complete (see "Key Usage Detection" below), every CNSA 1.0 non-compliant key is treated as blocking, the same as `--strict`, even without passing it — when "is this key in use?" can't be answered reliably, it's not safe to let that uncertainty silently exempt a weak key from failing the command.
+
+### Excluded Keys
+
+FusionAuth auto-provisions four fixed-name HMAC keys as infrastructure for client-secret-based ID token signing per the OIDC spec: `OpenID Connect compliant HMAC using SHA-256`, `OpenID Connect compliant HMAC using SHA-384`, `OpenID Connect compliant HMAC using SHA-512`, and `Tenant manager OpenID Connect compliant HMAC using SHA-256`. These names are fixed by FusionAuth and cannot be changed by an admin, and the keys aren't user-manageable — there's no way to rotate, resize, or delete them through normal key management — so they're excluded from the check entirely rather than reported as findings you can't act on.
+
+The exclusion matches on exact name (not a pattern) plus an HMAC key type, so an RSA/EC key can never be excluded via this path. Every excluded key's name and ID are still printed (and included as `excludedShadowKeys` in `--json` output) so the exclusion can be audited.
+
+The Key API also returns generic `Secret` entries — non-cryptographic stored values (algorithm `None`) that aren't signing/verification keys at all. These are excluded the same way, so they aren't evaluated as (and don't fail as) signing keys with no recognized algorithm. Excluded Secret entries are printed and included as `excludedSecretKeys` in `--json` output, same as the shadow keys above.
+
+### Key Usage Detection
+
+For each key, the command also reports whether it's actually referenced anywhere on the instance — a tenant or application's `jwtConfiguration` (access/ID token signing), an identity provider, a webhook's signature configuration, or an entity type — versus just sitting unused. This distinguishes "flagged and actively signing tokens" from "flagged but it's an unused default key with no real exposure."
+
+Usage detection works by scanning tenants, applications, identity providers, webhooks, and entity types for any field that references a key by ID — a singular field like `accessTokenKeyId`, `idTokenKeyId`, `signingKeyId`, or `defaultVerificationKeyId`, or a plural array field like `accessTokenVerificationKeyIds`, `idTokenVerificationKeyIds`, or `verificationKeyIds` (each ID in the array is indexed individually). This covers every field listed in FusionAuth's own ["Find Every Use of a Key"](https://fusionauth.io/docs/security/tokens-and-keys/signing-key-rotation#find-every-use-of-a-key) guide — tenant/application/entity-type JWT configuration, external JWT and SAML v2 identity providers, application SAML v2 configuration, and webhook signature configuration. It's a best-effort static scan of known field names, not a guarantee — if one or more of those lookups doesn't complete (insufficient API key permissions, a server error, a network problem), the result notes that the usage scan is incomplete, "not referenced" results should be treated with caution, and every CNSA 1.0 non-compliant key is conservatively treated as blocking (see "Exit Code and `--strict`" above) rather than silently assumed unused.
+
+Note that FusionAuth's Key API does not always return a `length` for HMAC keys (the secret itself isn't returned by default), which is why some HMAC keys may show up as "length is unknown" even when they're in active use.
+
+For more information, see the NSA advisory ["Immediate Actions to Push Toward Post-Quantum"](https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF) (PP-26-4956).
