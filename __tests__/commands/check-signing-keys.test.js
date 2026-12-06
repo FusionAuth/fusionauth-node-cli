@@ -575,4 +575,119 @@ describe('buildKeyUsageIndex()', () => {
     assert.equal(index.get('key-1').length, 1)
     assert.equal(index.size, 1)
   })
+
+  // Every field FusionAuth's own docs list under "Find Every Use of a Key"
+  // (https://fusionauth.io/docs/security/tokens-and-keys/signing-key-rotation#find-every-use-of-a-key)
+  // must be detected. This test locks that list in as a regression guard —
+  // if a future refactor narrows the field-name pattern or the set of
+  // entities scanned, this is what should catch it.
+  test('detects every key reference field documented in the signing key rotation guide', () => {
+    const sources = [
+      {
+        entityType: 'tenant',
+        id: 't-1',
+        name: 'Default',
+        data: {
+          jwtConfiguration: {
+            accessTokenKeyId: 'KEY_tenant_accessTokenKeyId',
+            accessTokenVerificationKeyIds: ['KEY_tenant_accessTokenVerificationKeyIds'],
+            idTokenKeyId: 'KEY_tenant_idTokenKeyId',
+            idTokenVerificationKeyIds: ['KEY_tenant_idTokenVerificationKeyIds'],
+          },
+        },
+      },
+      {
+        entityType: 'application',
+        id: 'a-1',
+        name: 'My App',
+        data: {
+          jwtConfiguration: {
+            accessTokenKeyId: 'KEY_app_accessTokenKeyId',
+            accessTokenVerificationKeyIds: ['KEY_app_accessTokenVerificationKeyIds'],
+            idTokenKeyId: 'KEY_app_idTokenKeyId',
+            idTokenVerificationKeyIds: ['KEY_app_idTokenVerificationKeyIds'],
+          },
+          samlv2Configuration: {
+            keyId: 'KEY_app_saml_keyId',
+            defaultVerificationKeyId: 'KEY_app_saml_defaultVerificationKeyId',
+            verificationKeyIds: ['KEY_app_saml_verificationKeyIds'],
+            assertionEncryptionConfiguration: {
+              keyTransportEncryptionKeyId: 'KEY_app_saml_keyTransportEncryptionKeyId',
+            },
+            logout: {
+              keyId: 'KEY_app_saml_logout_keyId',
+              defaultVerificationKeyId: 'KEY_app_saml_logout_defaultVerificationKeyId',
+              verificationKeyIds: ['KEY_app_saml_logout_verificationKeyIds'],
+              singleLogout: {
+                keyId: 'KEY_app_saml_logout_singleLogout_keyId',
+              },
+            },
+          },
+        },
+      },
+      {
+        entityType: 'entityType',
+        id: 'et-1',
+        name: 'My Entity Type',
+        data: { jwtConfiguration: { accessTokenKeyId: 'KEY_entityType_accessTokenKeyId' } },
+      },
+      {
+        // External JWT IdP
+        entityType: 'identityProvider',
+        id: 'idp-externaljwt',
+        name: 'External JWT IdP',
+        data: { defaultKeyId: 'KEY_idp_defaultKeyId', verificationKeyIds: ['KEY_idp_externalJwt_verificationKeyIds'] },
+      },
+      {
+        // SAML v2 IdP
+        entityType: 'identityProvider',
+        id: 'idp-saml',
+        name: 'SAML v2 IdP',
+        data: {
+          keyId: 'KEY_idp_saml_keyId',
+          requestSigningKeyId: 'KEY_idp_requestSigningKeyId',
+          verificationKeyIds: ['KEY_idp_saml_verificationKeyIds'],
+        },
+      },
+      {
+        entityType: 'webhook',
+        id: 'wh-1',
+        name: 'My Webhook',
+        data: { signatureConfiguration: { signingKeyId: 'KEY_webhook_signingKeyId' } },
+      },
+    ]
+
+    const index = buildKeyUsageIndex(sources)
+
+    const expectedKeyIds = [
+      'KEY_tenant_accessTokenKeyId',
+      'KEY_tenant_accessTokenVerificationKeyIds',
+      'KEY_tenant_idTokenKeyId',
+      'KEY_tenant_idTokenVerificationKeyIds',
+      'KEY_app_accessTokenKeyId',
+      'KEY_app_accessTokenVerificationKeyIds',
+      'KEY_app_idTokenKeyId',
+      'KEY_app_idTokenVerificationKeyIds',
+      'KEY_entityType_accessTokenKeyId',
+      'KEY_idp_defaultKeyId',
+      'KEY_idp_externalJwt_verificationKeyIds',
+      'KEY_app_saml_keyTransportEncryptionKeyId',
+      'KEY_app_saml_defaultVerificationKeyId',
+      'KEY_app_saml_keyId',
+      'KEY_app_saml_logout_defaultVerificationKeyId',
+      'KEY_app_saml_logout_singleLogout_keyId',
+      'KEY_app_saml_logout_keyId',
+      'KEY_app_saml_logout_verificationKeyIds',
+      'KEY_app_saml_verificationKeyIds',
+      'KEY_idp_saml_keyId',
+      'KEY_idp_requestSigningKeyId',
+      'KEY_idp_saml_verificationKeyIds',
+      'KEY_webhook_signingKeyId',
+    ]
+
+    for (const keyId of expectedKeyIds) {
+      assert.ok(index.has(keyId), `expected ${keyId} to be indexed`)
+    }
+    assert.equal(index.size, expectedKeyIds.length)
+  })
 })
