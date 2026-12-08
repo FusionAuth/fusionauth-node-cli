@@ -79,7 +79,7 @@ const strictOption = new Option(
 
 const quietOption = new Option(
     '-q, --quiet',
-    'Only print non-compliant keys and the summary; suppress banner, compliant-key detail, and footer links. Ignored when --json is set.'
+    'Only print non-compliant keys and the summary, without reasons; suppress this command\'s header, compliant-key detail, and footer links. Ignored when --json is set. Does not suppress the CLI\'s startup banner (printed to stderr before any command runs).'
 ).default(false);
 
 // -- Reference ---------------------------------------------------------------
@@ -648,11 +648,13 @@ const action = async function (options: {
                         console.log(chalk.green(`  ✓ CNSA 1.0 compliant`));
                     } else {
                         console.log(chalk.red(`  ✗ CNSA 1.0 non-compliant`));
-                        for (const reason of e.cnsa1.reasons) {
-                            console.log(chalk.red(`    - ${reason}`));
-                        }
-                        if (!strict && !e.inUse && !usageScanIncomplete) {
-                            console.log(chalk.gray(`    (not currently in use — won't fail the command unless --strict is passed)`));
+                        if (!quiet) {
+                            for (const reason of e.cnsa1.reasons) {
+                                console.log(chalk.red(`    - ${reason}`));
+                            }
+                            if (!strict && !e.inUse && !usageScanIncomplete) {
+                                console.log(chalk.gray(`    (not currently in use — won't fail the command unless --strict is passed)`));
+                            }
                         }
                     }
                 }
@@ -662,8 +664,10 @@ const action = async function (options: {
                         console.log(chalk.green(`  ✓ CNSA 2.0 compliant`));
                     } else {
                         console.log(chalk.yellow(`  ⚠ CNSA 2.0 non-compliant`));
-                        for (const reason of e.cnsa2.reasons) {
-                            console.log(chalk.yellow(`    - ${reason}`));
+                        if (!quiet) {
+                            for (const reason of e.cnsa2.reasons) {
+                                console.log(chalk.yellow(`    - ${reason}`));
+                            }
                         }
                     }
                 }
