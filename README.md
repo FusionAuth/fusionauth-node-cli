@@ -237,10 +237,27 @@ fusionauth check:signing-keys --key <api-key> --host <url> --quiet
 
 ### Quiet Mode
 
-`-q`/`--quiet` trims the output down to what's actionable: it suppresses this command's header, non-compliance reasons, and the educational footer link, and hides individual keys that aren't worth your attention:
+`-q`/`--quiet` trims the output down to what's actionable: it suppresses this command's header, the educational footer link, and the "Excluded N shadow/Secret key(s)" notes, and hides individual keys that aren't worth your attention:
 
 - A compliant key is always hidden.
 - A non-compliant key is hidden too, *unless* it's actually in use (referenced by a tenant, application, identity provider, webhook, or entity type), `--strict` is passed, or the usage scan itself was incomplete (in which case "not in use" can't be trusted, so nothing is hidden on that basis) — matching the same policy that decides the exit code (see "Exit Code and `--strict`" above).
+
+Keys that are still shown use a trimmed, per-key format instead of the full listing: just the algorithm, which tenant(s)/application(s)/identity provider(s)/webhook(s)/entity type(s) reference the key (grouped by type, each entity listed once, omitted entirely if the key isn't in use), and a one-line compliant/non-compliant/unverifiable verdict per suite — no reasons, no key length, no usage field paths. For example:
+
+```
+Key: "Default signing key" (76d06816-fd7b-4b43-8cda-50e47767964b)
+  Algorithm: HS256
+  In use by:
+    - tenant(s)
+      "assess-testapp-tenant" (79d48709-6d57-568b-8d1b-babec461e8df)
+      "Default" (f3376cc5-0a90-4f25-ab82-6ece2fef98f5)
+    - application(s)
+      "hackfest-mcp" (f708d83a-eafe-4bec-8a8a-327fc64c318c)
+      "hackfest-api" (70e23f7a-6fd6-4447-9458-3d771477c9e0)
+      "FusionAuth" (3c219e58-ed0e-4b18-ad48-f4f92793ae32)
+  ✗ CNSA 1.0 non-compliant
+  ⚠ CNSA 2.0 non-compliant
+```
 
 The final summary is always printed, even if every key was hidden. `--quiet` has no effect when `--json` is also set. It does *not* suppress the CLI's startup banner (printed to stderr before any command runs).
 

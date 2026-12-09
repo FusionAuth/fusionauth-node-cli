@@ -95,7 +95,7 @@ const strictOption = new Option(
 
 const quietOption = new Option(
     '-q, --quiet',
-    'Only print non-compliant keys and the summary, without reasons; suppress this command\'s header, compliant-key detail, and footer links. Unverifiable keys (length not reported by FusionAuth) still appear in the consolidated unverifiable-keys note. Ignored when --json is set. Does not suppress the CLI\'s startup banner (printed to stderr before any command runs).'
+    'Only print non-compliant/unverifiable keys and the summary, each trimmed to algorithm, the tenant(s)/application(s)/etc. that reference it, and a one-line verdict per suite — no reasons, length, or field paths. Suppresses this command\'s header, compliant-key detail, and footer links. Ignored when --json is set. Does not suppress the CLI\'s startup banner (printed to stderr before any command runs).'
 ).default(false);
 
 // -- Reference ---------------------------------------------------------------
@@ -422,6 +422,39 @@ export function buildKeyUsageIndex(sources: UsageSource[]): Map<string, KeyUsage
 
 // -- Suite filter helper -------------------------------------------------------
 
+const USAGE_GROUP_ORDER: KeyUsage['entityType'][] = ['tenant', 'application', 'identityProvider', 'webhook', 'entityType'];
+
+const USAGE_GROUP_LABELS: Record<KeyUsage['entityType'], string> = {
+    tenant: 'tenant(s)',
+    application: 'application(s)',
+    identityProvider: 'identity provider(s)',
+    webhook: 'webhook(s)',
+    entityType: 'entity type(s)',
+};
+
+/**
+ * Groups a key's usages by entity type for the trimmed --quiet listing, deduping
+ * so an entity referencing the key via more than one field (e.g. both
+ * accessTokenKeyId and idTokenKeyId on the same application) is only listed once.
+ */
+export function groupUsagesByEntityType(usages: KeyUsage[]): Array<{ entityType: KeyUsage['entityType']; label: string; entities: Array<{ id: string; name: string }> }> {
+    const byType = new Map<KeyUsage['entityType'], Map<string, string>>();
+
+    for (const usage of usages) {
+        const entities = byType.get(usage.entityType) ?? new Map<string, string>();
+        entities.set(usage.entityId, usage.entityName);
+        byType.set(usage.entityType, entities);
+    }
+
+    return USAGE_GROUP_ORDER
+        .filter(entityType => byType.has(entityType))
+        .map(entityType => ({
+            entityType,
+            label: USAGE_GROUP_LABELS[entityType],
+            entities: Array.from(byType.get(entityType)!.entries()).map(([id, name]) => ({id, name})),
+        }));
+}
+
 export function resolveSuiteFilter(suite?: string): CnsaSuite | 'both' {
     return suite === '1.0' ? 'CNSA 1.0' : suite === '2.0' ? 'CNSA 2.0' : 'both';
 }
@@ -624,6 +657,21 @@ export async function executeCheckSigningKeys(options: {
 
 // -- Main Action -------------------------------------------------------------
 
+/** Single-line compliance status for a suite, used by --quiet's trimmed per-key output. */
+function printComplianceStatusLine(suite: CnsaSuite, evalResult: SuiteEvaluation): string {
+    const label = suite === 'CNSA 1.0' ? '✗ CNSA 1.0 non-compliant' : '⚠ CNSA 2.0 non-compliant';
+    const color = suite === 'CNSA 1.0' ? chalk.red : chalk.yellow;
+
+    switch (evalResult.status) {
+        case 'compliant':
+            return chalk.green(`  ✓ ${suite} compliant`);
+        case 'non_compliant':
+            return color(`  ${label}`);
+        case 'unknown':
+            return chalk.yellow(`  ? ${suite} unverifiable (length unknown)`);
+    }
+}
+
 const action = async function (options: {
     key: string;
     host: string;
@@ -716,6 +764,29 @@ const action = async function (options: {
 
             for (const e of keysToPrint) {
                 console.log(chalk.cyan(`\nKey: "${e.name}" (${e.id})`));
+
+                if (quiet) {
+                    console.log(chalk.cyan(`  Algorithm: ${e.algorithm}`));
+
+                    if (e.inUse) {
+                        console.log(chalk.cyan(`  In use by:`));
+                        for (const group of groupUsagesByEntityType(e.usages)) {
+                            console.log(chalk.cyan(`    - ${group.label}`));
+                            for (const entity of group.entities) {
+                                console.log(chalk.cyan(`      "${entity.name}" (${entity.id})`));
+                            }
+                        }
+                    }
+
+                    if (suiteFilter === 'CNSA 1.0' || suiteFilter === 'both') {
+                        console.log(printComplianceStatusLine('CNSA 1.0', e.cnsa1));
+                    }
+                    if (suiteFilter === 'CNSA 2.0' || suiteFilter === 'both') {
+                        console.log(printComplianceStatusLine('CNSA 2.0', e.cnsa2));
+                    }
+                    continue;
+                }
+
                 console.log(chalk.cyan(`  Algorithm: ${e.algorithm}${e.length != null ? `, Length: ${e.length} bits` : ''}`));
 
                 if (e.inUse) {
@@ -732,13 +803,11 @@ const action = async function (options: {
                         console.log(chalk.green(`  ✓ CNSA 1.0 compliant`));
                     } else if (e.cnsa1.status === 'non_compliant') {
                         console.log(chalk.red(`  ✗ CNSA 1.0 non-compliant`));
-                        if (!quiet) {
-                            for (const reason of e.cnsa1.reasons) {
-                                console.log(chalk.red(`    - ${reason}`));
-                            }
-                            if (!strict && !e.inUse && !usageScanIncomplete) {
-                                console.log(chalk.gray(`    (not currently in use — won't fail the command unless --strict is passed)`));
-                            }
+                        for (const reason of e.cnsa1.reasons) {
+                            console.log(chalk.red(`    - ${reason}`));
+                        }
+                        if (!strict && !e.inUse && !usageScanIncomplete) {
+                            console.log(chalk.gray(`    (not currently in use — won't fail the command unless --strict is passed)`));
                         }
                     }
                     // 'unknown' keys are omitted here; they're called out together
@@ -750,10 +819,8 @@ const action = async function (options: {
                         console.log(chalk.green(`  ✓ CNSA 2.0 compliant`));
                     } else if (e.cnsa2.status === 'non_compliant') {
                         console.log(chalk.yellow(`  ⚠ CNSA 2.0 non-compliant`));
-                        if (!quiet) {
-                            for (const reason of e.cnsa2.reasons) {
-                                console.log(chalk.yellow(`    - ${reason}`));
-                            }
+                        for (const reason of e.cnsa2.reasons) {
+                            console.log(chalk.yellow(`    - ${reason}`));
                         }
                     }
                     // 'unknown' keys are omitted here; see note above.
