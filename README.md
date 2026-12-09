@@ -39,7 +39,7 @@ Currently, the CLI supports the following commands:
 - OAuth 2.1 compliance check
   - `fusionauth check:oauth-2-1` - Checks FusionAuth configuration for OAuth 2.1 compliance.
 - Signing key CNSA (post-quantum) compliance check
-  - `fusionauth check:signing-keys` - Checks all FusionAuth signing keys against NSA CNSA 1.0/2.0 guidance.
+  - `fusionauth check:signing-keys` - Checks all FusionAuth signing keys against NSA CNSA 1.0/2.0 post-quantum guidance.
 - Applications (beta)
   - `fusionauth application:create --name <name> --profile <spa|native|webapp> --redirect-uri <uri...> [--authorized-origin-url <url...>]` - Create an application in one of a few pre-defined, standard security profiles (spa, native, or webapp), automatically configuring the associated OAuth/JWT settings (and CORS headers, for spa — native apps don't go through a browser's CORS enforcement, so this is skipped for native). `--authorized-origin-url` is required if the app will make cross-origin requests from the browser, since enabling CORS alone doesn't allow any origin through — the origin still needs to be added to the system's CORS allowlist.
   - `fusionauth application:create [--name <name>] --data <json|@file.json>` - Create an application from a full custom JSON configuration, for cases the standard profiles don't cover. The JSON's own `name` field is used unless `--name` is explicitly passed, in which case it overrides the JSON.
@@ -240,7 +240,7 @@ fusionauth check:signing-keys --key <api-key> --host <url> --quiet
 `-q`/`--quiet` trims the output down to what's actionable: it suppresses this command's header, non-compliance reasons, and the educational footer link, and hides individual keys that aren't worth your attention:
 
 - A compliant key is always hidden.
-- A non-compliant key is hidden too, *unless* it's actually in use (referenced by a tenant, application, identity provider, webhook, or entity type) or `--strict` is passed — matching the same policy that decides the exit code (see "Exit Code and `--strict`" above).
+- A non-compliant key is hidden too, *unless* it's actually in use (referenced by a tenant, application, identity provider, webhook, or entity type), `--strict` is passed, or the usage scan itself was incomplete (in which case "not in use" can't be trusted, so nothing is hidden on that basis) — matching the same policy that decides the exit code (see "Exit Code and `--strict`" above).
 
 The final summary is always printed, even if every key was hidden. `--quiet` has no effect when `--json` is also set. It does *not* suppress the CLI's startup banner (printed to stderr before any command runs).
 
@@ -283,7 +283,7 @@ FusionAuth auto-provisions four fixed-name HMAC keys as infrastructure for clien
 
 The exclusion matches on exact name (not a pattern) plus an HMAC key type, so an RSA/EC key can never be excluded via this path. These keys are always excluded from the compliance check, but only the ones actually referenced somewhere are printed (and included as `excludedShadowKeys` in `--json` output) — every FusionAuth tenant has these four keys regardless of whether OIDC client-secret signing is actually used, so listing all of them every run would mostly be noise. This note is shown whether or not `--quiet` is passed, since it only appears when there's something to act on.
 
-The Key API also returns generic `Secret` entries — non-cryptographic stored values (algorithm `None`) that aren't signing/verification keys at all. These are excluded the same way, so they aren't evaluated as (and don't fail as) signing keys with no recognized algorithm. Excluded Secret entries are printed and included as `excludedSecretKeys` in `--json` output, same as the shadow keys above.
+The Key API also returns generic `Secret` entries — non-cryptographic stored values (algorithm `None`) that aren't signing/verification keys at all. These are excluded the same way, so they aren't evaluated as (and don't fail as) signing keys with no recognized algorithm. Excluded Secret entries are included as `excludedSecretKeys` in `--json` output, same as the shadow keys above, and are printed in the human-readable listing unless `--quiet` is passed (unlike the shadow key listing, which is always shown).
 
 ### Key Usage Detection
 
