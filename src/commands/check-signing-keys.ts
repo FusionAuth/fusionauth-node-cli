@@ -191,13 +191,21 @@ export function evaluateCnsa1(algorithm: string | undefined, length: number | nu
             status = 'non_compliant';
             break;
         case KeyAlgorithm.ES384:
-            if (length != null && length !== 384) {
+            if (length == null) {
+                reasons.push('ECDSA key length is unknown; unable to confirm it is on Curve P-384 (384 bits) as required for ES384.');
+                status = 'unknown';
+                guidance = 'Regenerate via Key Master or the Generate a Key API on Curve P-384, or confirm the existing curve/length against your own records.';
+            } else if (length !== 384) {
                 reasons.push(`ECDSA key length is ${length} bits; expected 384 bits (Curve P-384) for ES384.`);
                 status = 'non_compliant';
             }
             break;
         case KeyAlgorithm.ES512:
-            if (length != null && length !== 521) {
+            if (length == null) {
+                reasons.push('ECDSA key length is unknown; unable to confirm it is on Curve P-521 (521 bits) as required for ES512.');
+                status = 'unknown';
+                guidance = 'Regenerate via Key Master or the Generate a Key API on Curve P-521, or confirm the existing curve/length against your own records.';
+            } else if (length !== 521) {
                 reasons.push(`ECDSA key length is ${length} bits; expected 521 bits (Curve P-521) for ES512.`);
                 status = 'non_compliant';
             }

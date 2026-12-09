@@ -86,6 +86,20 @@ describe('evaluateCnsa1()', () => {
     assert.match(result.guidance, /3072/)
   })
 
+  test('ES384/ES512 with unknown length is status "unknown" with guidance, not a confirmed failure', () => {
+    const es384 = evaluateCnsa1('ES384', null)
+    assert.equal(es384.compliant, false)
+    assert.equal(es384.status, 'unknown')
+    assert.match(es384.reasons[0], /unknown/)
+    assert.match(es384.guidance, /P-384/)
+
+    const es512 = evaluateCnsa1('ES512', null)
+    assert.equal(es512.compliant, false)
+    assert.equal(es512.status, 'unknown')
+    assert.match(es512.reasons[0], /unknown/)
+    assert.match(es512.guidance, /P-521/)
+  })
+
   test('HS384/HS512 with a key >= 256 bits are compliant (HMAC is symmetric, not vulnerable to Shor\'s algorithm)', () => {
     assert.equal(evaluateCnsa1('HS384', 384).compliant, true)
     assert.equal(evaluateCnsa1('HS512', 512).compliant, true)
