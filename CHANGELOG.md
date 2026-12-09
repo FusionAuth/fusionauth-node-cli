@@ -1,13 +1,11 @@
 # [1.11.0-next.2](https://github.com/FusionAuth/fusionauth-node-cli/compare/v1.11.0-next.1...v1.11.0-next.2) (2026-12-09)
 
-
 ### Bug Fixes
 
 * continues catching up the prerelease branches ([0d5da46](https://github.com/FusionAuth/fusionauth-node-cli/commit/0d5da4637baf2b93f17133897360c1ab31fead2d))
 * fixes issue with semantic releases by skipping a patch ([c02fe54](https://github.com/FusionAuth/fusionauth-node-cli/commit/c02fe54d72549c9306c44e1a2171c014c7656257))
 
 # [1.11.0-next.2](https://github.com/FusionAuth/fusionauth-node-cli/compare/v1.11.0-next.1...v1.11.0-next.2) (2026-12-09)
-
 
 ### Bug Fixes
 
