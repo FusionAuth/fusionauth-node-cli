@@ -237,7 +237,7 @@ fusionauth check:signing-keys --key <api-key> --host <url> --quiet
 
 ### Quiet Mode
 
-`-q`/`--quiet` trims the output down to what's actionable: it suppresses this command's header, the "Excluded N shadow key(s)" note, non-compliance reasons, and the educational footer link, and hides individual keys that aren't worth your attention:
+`-q`/`--quiet` trims the output down to what's actionable: it suppresses this command's header, non-compliance reasons, and the educational footer link, and hides individual keys that aren't worth your attention:
 
 - A compliant key is always hidden.
 - A non-compliant key is hidden too, *unless* it's actually in use (referenced by a tenant, application, identity provider, webhook, or entity type) or `--strict` is passed — matching the same policy that decides the exit code (see "Exit Code and `--strict`" above).
@@ -281,7 +281,7 @@ If the usage scan itself couldn't complete (see "Key Usage Detection" below), ev
 
 FusionAuth auto-provisions four fixed-name HMAC keys as infrastructure for client-secret-based ID token signing per the OIDC spec: `OpenID Connect compliant HMAC using SHA-256`, `OpenID Connect compliant HMAC using SHA-384`, `OpenID Connect compliant HMAC using SHA-512`, and `Tenant manager OpenID Connect compliant HMAC using SHA-256`. These names are fixed by FusionAuth and cannot be changed by an admin, and the keys aren't user-manageable — there's no way to rotate, resize, or delete them through normal key management — so they're excluded from the check entirely rather than reported as findings you can't act on.
 
-The exclusion matches on exact name (not a pattern) plus an HMAC key type, so an RSA/EC key can never be excluded via this path. Every excluded key's name and ID are still printed (and included as `excludedShadowKeys` in `--json` output) so the exclusion can be audited.
+The exclusion matches on exact name (not a pattern) plus an HMAC key type, so an RSA/EC key can never be excluded via this path. These keys are always excluded from the compliance check, but only the ones actually referenced somewhere are printed (and included as `excludedShadowKeys` in `--json` output) — every FusionAuth tenant has these four keys regardless of whether OIDC client-secret signing is actually used, so listing all of them every run would mostly be noise. This note is shown whether or not `--quiet` is passed, since it only appears when there's something to act on.
 
 The Key API also returns generic `Secret` entries — non-cryptographic stored values (algorithm `None`) that aren't signing/verification keys at all. These are excluded the same way, so they aren't evaluated as (and don't fail as) signing keys with no recognized algorithm. Excluded Secret entries are printed and included as `excludedSecretKeys` in `--json` output, same as the shadow keys above.
 

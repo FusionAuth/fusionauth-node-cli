@@ -360,7 +360,7 @@ describe('executeCheckSigningKeys()', () => {
     assert.equal(result.evaluations[0].inUse, false)
   })
 
-  test('excludes FusionAuth-managed OpenID Connect shadow keys from evaluation', async () => {
+  test('excludes FusionAuth-managed OpenID Connect shadow keys from evaluation, and omits them from excludedShadowKeys when unused', async () => {
     nock(FA_HOST)
       .get('/api/key')
       .reply(200, {
@@ -377,11 +377,38 @@ describe('executeCheckSigningKeys()', () => {
     const result = await executeCheckSigningKeys({ key: API_KEY, host: FA_HOST })
     assert.equal(result.evaluations.length, 1)
     assert.equal(result.evaluations[0].id, 'key-1')
-    assert.equal(result.excludedShadowKeyCount, 4)
-    assert.deepEqual(
-      result.excludedShadowKeys.map(k => k.id).sort(),
-      ['shadow-256', 'shadow-384', 'shadow-512', 'shadow-tm-256'].sort()
-    )
+    // None of the shadow keys are referenced by anything in this fixture, so none are surfaced.
+    assert.equal(result.excludedShadowKeyCount, 0)
+    assert.deepEqual(result.excludedShadowKeys, [])
+  })
+
+  test('surfaces an excluded shadow key in excludedShadowKeys when it is actually in use', async () => {
+    nock(FA_HOST)
+      .get('/api/key')
+      .reply(200, {
+        keys: [
+          { id: 'key-1', name: 'Good RSA', algorithm: 'RS384', length: 4096, type: 'RSA' },
+          { id: 'shadow-256', name: 'OpenID Connect compliant HMAC using SHA-256', algorithm: 'HS256', type: 'HMAC' },
+        ],
+      })
+    nock(FA_HOST)
+      .get('/api/tenant')
+      .reply(200, {
+        tenants: [{
+          id: 'tenant-1',
+          name: 'Default',
+          jwtConfiguration: { accessTokenKeyId: 'shadow-256' },
+        }],
+      })
+    nock(FA_HOST).get('/api/application').reply(200, { applications: [] })
+    nock(FA_HOST).get('/api/identity-provider').reply(200, { identityProviders: [] })
+    nock(FA_HOST).get('/api/webhook').reply(200, { webhooks: [] })
+    nock(FA_HOST).get('/api/entity/type').reply(200, { entityTypes: [] })
+
+    const result = await executeCheckSigningKeys({ key: API_KEY, host: FA_HOST })
+    assert.equal(result.evaluations.length, 1)
+    assert.equal(result.excludedShadowKeyCount, 1)
+    assert.deepEqual(result.excludedShadowKeys, [{ id: 'shadow-256', name: 'OpenID Connect compliant HMAC using SHA-256' }])
   })
 
   test('does not exclude an RSA/EC key whose name coincidentally matches the shadow-key pattern', async () => {

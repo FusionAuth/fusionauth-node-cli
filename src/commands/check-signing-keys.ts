@@ -131,9 +131,10 @@ const CNSA_MIN_HMAC_KEY_BITS = 256;
  *
  * The HMAC type check is extra defense in depth: it guarantees an RSA/EC key can
  * never be excluded via this path, even in the (currently impossible) event one
- * somehow carried one of these exact names. Every excluded key's name/id is
- * still surfaced in the output (see excludedShadowKeys) so the exclusion can be
- * audited rather than taken on faith.
+ * somehow carried one of these exact names. Only the ones actually referenced
+ * somewhere are surfaced in the output (see excludedShadowKeys) — unused shadow
+ * keys exist on every tenant/instance regardless of whether OIDC client-secret
+ * signing is actually used, so listing all of them would mostly be noise.
  */
 const OPENID_CONNECT_SHADOW_KEY_NAMES = new Set([
     'OpenID Connect compliant HMAC using SHA-256',
@@ -502,9 +503,9 @@ export interface CheckSigningKeysResult {
     allCompliant?: boolean;
     /** True if one or more usage-source lookups (tenants, applications, etc.) failed, so "not in use" results may be incomplete. */
     usageScanIncomplete?: boolean;
-    /** Number of FusionAuth-managed OpenID Connect shadow keys excluded from the check (not user-manageable). */
+    /** Number of FusionAuth-managed OpenID Connect shadow keys excluded from the check that are actually in use (unused shadow keys exist regardless of usage, so they aren't counted or listed). */
     excludedShadowKeyCount?: number;
-    /** The excluded shadow keys themselves (id/name), so the exclusion can be audited rather than taken on faith. */
+    /** The excluded, in-use shadow keys themselves (id/name), so the exclusion can be audited rather than taken on faith. */
     excludedShadowKeys?: Array<{ id: string; name: string }>;
     /** Number of generic (non-signing) Secret-type key entries excluded from the check. */
     excludedSecretKeyCount?: number;
@@ -584,7 +585,7 @@ export async function executeCheckSigningKeys(options: {
         const usageIndex = buildKeyUsageIndex(sources);
         const checkableKeys = keysResponse.response.keys.filter(k => !isOpenIdConnectShadowKey(k) && !isNonSigningSecret(k));
         const excludedShadowKeys = keysResponse.response.keys
-            .filter(k => isOpenIdConnectShadowKey(k))
+            .filter(k => isOpenIdConnectShadowKey(k) && !!k.id && (usageIndex.get(k.id)?.length ?? 0) > 0)
             .map(k => ({id: k.id || 'unknown', name: k.name || 'Unnamed Key'}));
         const excludedShadowKeyCount = excludedShadowKeys.length;
         const excludedSecretKeys = keysResponse.response.keys
@@ -685,8 +686,8 @@ const action = async function (options: {
             };
             console.log(JSON.stringify(output, null, 2));
         } else {
-            if (excludedShadowKeyCount > 0 && !quiet) {
-                console.log(chalk.gray(`Excluded ${excludedShadowKeyCount} FusionAuth-managed OpenID Connect shadow key(s) (not user-manageable; matched by name and HMAC type):`));
+            if (excludedShadowKeyCount > 0) {
+                console.log(chalk.gray(`Excluded ${excludedShadowKeyCount} FusionAuth-managed OpenID Connect shadow key(s) that are in use (not user-manageable; matched by name and HMAC type):`));
                 for (const excluded of excludedShadowKeys) {
                     console.log(chalk.gray(`  - "${excluded.name}" (${excluded.id})`));
                 }
