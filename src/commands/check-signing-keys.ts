@@ -11,9 +11,23 @@ export type CnsaSuite = 'CNSA 1.0' | 'CNSA 2.0';
 
 export interface SuiteEvaluation {
     suite: CnsaSuite;
+    /** True only when status is 'compliant'. Kept so existing exit-code/quiet-mode/filter logic (which only needs pass/fail) doesn't have to special-case 'unknown'. */
     compliant: boolean;
-    /** Human-readable reasons the key failed. Empty when compliant. */
+    /**
+     * 'compliant': meets the suite's requirements.
+     * 'non_compliant': confirmed to fail the suite's requirements.
+     * 'unknown': FusionAuth doesn't report enough information (HMAC secret
+     * length, or an RSA/EC key's modulus/curve length) to confirm compliance
+     * either way. Treated the same as 'non_compliant' for exit-code and
+     * --quiet filtering purposes, since an unverifiable key can't be trusted,
+     * but called out separately in output so it isn't mistaken for a
+     * confirmed failure.
+     */
+    status: 'compliant' | 'non_compliant' | 'unknown';
+    /** Human-readable reasons the key failed or couldn't be verified. Empty when compliant. */
     reasons: string[];
+    /** Suggested next step to resolve an 'unknown' status. Unset otherwise. */
+    guidance?: string;
 }
 
 export interface KeyEvaluation {
@@ -44,6 +58,8 @@ interface JsonOutput {
     excludedShadowKeys: Array<{ id: string; name: string }>;
     excludedSecretKeyCount: number;
     excludedSecretKeys: Array<{ id: string; name: string }>;
+    /** Keys whose compliance couldn't be confirmed either way (see SuiteEvaluation's 'unknown' status) for at least one in-scope suite. */
+    unverifiableKeys: Array<{ id: string; name: string; algorithm: string; length: number | null; suites: CnsaSuite[] }>;
     suite: CnsaSuite | 'both';
     strict: boolean;
     source: string;
@@ -79,7 +95,7 @@ const strictOption = new Option(
 
 const quietOption = new Option(
     '-q, --quiet',
-    'Only print non-compliant keys and the summary, without reasons; suppress this command\'s header, compliant-key detail, and footer links. Ignored when --json is set. Does not suppress the CLI\'s startup banner (printed to stderr before any command runs).'
+    'Only print non-compliant keys and the summary, without reasons; suppress this command\'s header, compliant-key detail, and footer links. Unverifiable keys (length not reported by FusionAuth) still appear in the consolidated unverifiable-keys note. Ignored when --json is set. Does not suppress the CLI\'s startup banner (printed to stderr before any command runs).'
 ).default(false);
 
 // -- Reference ---------------------------------------------------------------
@@ -165,58 +181,76 @@ export function isNonSigningSecret(key: Key): boolean {
  */
 export function evaluateCnsa1(algorithm: string | undefined, length: number | null | undefined): SuiteEvaluation {
     const reasons: string[] = [];
+    let status: 'compliant' | 'non_compliant' | 'unknown' = 'compliant';
+    let guidance: string | undefined;
 
     switch (algorithm) {
         case KeyAlgorithm.ES256:
             reasons.push('ECDSA with curve P-256 (ES256) is not approved; CNSA 1.0 requires Curve P-384 (or P-521).');
+            status = 'non_compliant';
             break;
         case KeyAlgorithm.ES384:
             if (length != null && length !== 384) {
                 reasons.push(`ECDSA key length is ${length} bits; expected 384 bits (Curve P-384) for ES384.`);
+                status = 'non_compliant';
             }
             break;
         case KeyAlgorithm.ES512:
             if (length != null && length !== 521) {
                 reasons.push(`ECDSA key length is ${length} bits; expected 521 bits (Curve P-521) for ES512.`);
+                status = 'non_compliant';
             }
             break;
         case KeyAlgorithm.RS256:
             reasons.push('RS256 uses SHA-256, which is below CNSA 1.0\'s SHA-384 minimum hash size; use RS384 or RS512 instead (with a modulus of at least 3072 bits).');
+            status = 'non_compliant';
             break;
         case KeyAlgorithm.RS384:
         case KeyAlgorithm.RS512:
             if (length == null) {
                 reasons.push('RSA key modulus length is unknown; unable to confirm it meets the 3072-bit minimum.');
+                status = 'unknown';
+                guidance = `Regenerate via Key Master or the Generate a Key API with an explicit modulus of at least ${CNSA1_MIN_RSA_MODULUS_BITS} bits, or confirm the existing modulus length against your own records.`;
             } else if (length < CNSA1_MIN_RSA_MODULUS_BITS) {
                 reasons.push(`RSA modulus is ${length} bits; CNSA 1.0 requires a minimum of ${CNSA1_MIN_RSA_MODULUS_BITS} bits.`);
+                status = 'non_compliant';
             }
             break;
         case KeyAlgorithm.HS256:
             reasons.push('HS256 is non-compliant: CNSA 1.0 specifies SHA-384/512 for all hashing use, including inside HMAC. (Note: this is a literal reading of the published standard, not a statement that HS256 is cryptographically broken — HMAC\'s forgery-resistance depends on PRF/MAC security, not the hash\'s collision resistance, so SHA-256\'s weaker collision margin doesn\'t carry over the same way it does for signatures.) Use HS384 or HS512 to match the standard.');
+            status = 'non_compliant';
             break;
         case KeyAlgorithm.HS384:
         case KeyAlgorithm.HS512:
             if (length == null) {
-                reasons.push(`HMAC key length is unknown; unable to confirm it meets the ${CNSA_MIN_HMAC_KEY_BITS}-bit minimum.`);
+                reasons.push(`HMAC key length is unknown; FusionAuth does not report a length for HMAC keys, so compliance with the ${CNSA_MIN_HMAC_KEY_BITS}-bit minimum can't be confirmed.`);
+                status = 'unknown';
+                guidance = `Regenerate in Key Master with an explicit secret of at least ${CNSA_MIN_HMAC_KEY_BITS} bits (32+ random bytes), or confirm the existing secret's length against your own records — FusionAuth doesn't enforce a minimum HMAC secret length.`;
             } else if (length < CNSA_MIN_HMAC_KEY_BITS) {
                 reasons.push(`HMAC key is ${length} bits; CNSA requires a minimum of ${CNSA_MIN_HMAC_KEY_BITS} bits (matching the AES-256 symmetric-key bar).`);
+                status = 'non_compliant';
             }
             break;
         case KeyAlgorithm.Ed25519:
             reasons.push('EdDSA (Ed25519) is explicitly called out as not approved under CNSA 1.0 or CNSA 2.0.');
+            status = 'non_compliant';
             break;
         case KeyAlgorithm.None:
         case undefined:
             reasons.push('Key has no recognized signing algorithm.');
+            status = 'non_compliant';
             break;
         default:
             reasons.push(`Algorithm "${algorithm}" is not recognized against the CNSA 1.0 approved algorithm list.`);
+            status = 'non_compliant';
     }
 
     return {
         suite: 'CNSA 1.0',
-        compliant: reasons.length === 0,
+        compliant: status === 'compliant',
+        status,
         reasons,
+        guidance,
     };
 }
 
@@ -241,26 +275,40 @@ export function evaluateCnsa2(algorithm: string | undefined, length: number | nu
             return {
                 suite: 'CNSA 2.0',
                 compliant: false,
+                status: 'non_compliant',
                 reasons: ['HS256 is non-compliant: CNSA 2.0 specifies SHA-384/512 for all hashing use, including inside HMAC. (Note: this is a literal reading of the published standard, not a statement that HS256 is cryptographically broken — HMAC\'s forgery-resistance depends on PRF/MAC security, not the hash\'s collision resistance, so SHA-256\'s weaker collision margin doesn\'t carry over the same way it does for signatures.) Use HS384 or HS512 to match the standard.'],
             };
         case KeyAlgorithm.HS384:
         case KeyAlgorithm.HS512: {
-            const reasons: string[] = [];
             if (length == null) {
-                reasons.push(`HMAC key length is unknown; unable to confirm it meets the ${CNSA_MIN_HMAC_KEY_BITS}-bit minimum.`);
-            } else if (length < CNSA_MIN_HMAC_KEY_BITS) {
-                reasons.push(`HMAC key is ${length} bits; CNSA requires a minimum of ${CNSA_MIN_HMAC_KEY_BITS} bits (matching the AES-256 symmetric-key bar).`);
+                return {
+                    suite: 'CNSA 2.0',
+                    compliant: false,
+                    status: 'unknown',
+                    reasons: [`HMAC key length is unknown; FusionAuth does not report a length for HMAC keys, so compliance with the ${CNSA_MIN_HMAC_KEY_BITS}-bit minimum can't be confirmed.`],
+                    guidance: `Regenerate in Key Master with an explicit secret of at least ${CNSA_MIN_HMAC_KEY_BITS} bits (32+ random bytes), or confirm the existing secret's length against your own records — FusionAuth doesn't enforce a minimum HMAC secret length.`,
+                };
+            }
+            if (length < CNSA_MIN_HMAC_KEY_BITS) {
+                return {
+                    suite: 'CNSA 2.0',
+                    compliant: false,
+                    status: 'non_compliant',
+                    reasons: [`HMAC key is ${length} bits; CNSA requires a minimum of ${CNSA_MIN_HMAC_KEY_BITS} bits (matching the AES-256 symmetric-key bar).`],
+                };
             }
             return {
                 suite: 'CNSA 2.0',
-                compliant: reasons.length === 0,
-                reasons,
+                compliant: true,
+                status: 'compliant',
+                reasons: [],
             };
         }
         default:
             return {
                 suite: 'CNSA 2.0',
                 compliant: false,
+                status: 'non_compliant',
                 reasons: [`Algorithm "${algorithm ?? 'none'}" is not a post-quantum algorithm; CNSA 2.0 requires ML-DSA-87 for asymmetric digital signatures.`],
             };
     }
@@ -373,6 +421,26 @@ export function isRelevantlyCompliant(evalResult: KeyEvaluation, suiteFilter: Cn
     if (suiteFilter === 'CNSA 1.0') return evalResult.cnsa1.compliant;
     if (suiteFilter === 'CNSA 2.0') return evalResult.cnsa2.compliant;
     return evalResult.cnsa1.compliant && evalResult.cnsa2.compliant;
+}
+
+/**
+ * Keys whose compliance couldn't be confirmed either way for at least one
+ * in-scope suite (status 'unknown' — see SuiteEvaluation), along with which
+ * suite(s) are unverifiable for each. Used to surface a single consolidated
+ * "review manually" note instead of repeating per-key caveats.
+ */
+export function computeUnverifiableKeys(
+    evaluations: KeyEvaluation[],
+    suiteFilter: CnsaSuite | 'both'
+): Array<{ key: KeyEvaluation; suites: CnsaSuite[] }> {
+    return evaluations
+        .map(key => {
+            const suites: CnsaSuite[] = [];
+            if ((suiteFilter === 'CNSA 1.0' || suiteFilter === 'both') && key.cnsa1.status === 'unknown') suites.push('CNSA 1.0');
+            if ((suiteFilter === 'CNSA 2.0' || suiteFilter === 'both') && key.cnsa2.status === 'unknown') suites.push('CNSA 2.0');
+            return {key, suites};
+        })
+        .filter(({suites}) => suites.length > 0);
 }
 
 /**
@@ -593,6 +661,13 @@ const action = async function (options: {
                 excludedShadowKeys,
                 excludedSecretKeyCount,
                 excludedSecretKeys,
+                unverifiableKeys: computeUnverifiableKeys(evaluations, suiteFilter).map(({key, suites}) => ({
+                    id: key.id,
+                    name: key.name,
+                    algorithm: key.algorithm,
+                    length: key.length,
+                    suites,
+                })),
                 suite: suiteFilter,
                 strict,
                 source: 'NSA Immediate Actions to Push Toward Post-Quantum (PP-26-4956, December 2026)',
@@ -644,9 +719,9 @@ const action = async function (options: {
                 }
 
                 if (suiteFilter === 'CNSA 1.0' || suiteFilter === 'both') {
-                    if (e.cnsa1.compliant) {
+                    if (e.cnsa1.status === 'compliant') {
                         console.log(chalk.green(`  ✓ CNSA 1.0 compliant`));
-                    } else {
+                    } else if (e.cnsa1.status === 'non_compliant') {
                         console.log(chalk.red(`  ✗ CNSA 1.0 non-compliant`));
                         if (!quiet) {
                             for (const reason of e.cnsa1.reasons) {
@@ -657,12 +732,14 @@ const action = async function (options: {
                             }
                         }
                     }
+                    // 'unknown' keys are omitted here; they're called out together
+                    // in the "Compliance Unverifiable" section of the summary below.
                 }
 
                 if (suiteFilter === 'CNSA 2.0' || suiteFilter === 'both') {
-                    if (e.cnsa2.compliant) {
+                    if (e.cnsa2.status === 'compliant') {
                         console.log(chalk.green(`  ✓ CNSA 2.0 compliant`));
-                    } else {
+                    } else if (e.cnsa2.status === 'non_compliant') {
                         console.log(chalk.yellow(`  ⚠ CNSA 2.0 non-compliant`));
                         if (!quiet) {
                             for (const reason of e.cnsa2.reasons) {
@@ -670,30 +747,53 @@ const action = async function (options: {
                             }
                         }
                     }
+                    // 'unknown' keys are omitted here; see note above.
                 }
             }
 
             console.log(chalk.blue('\n=== Signing Key CNSA Compliance Summary ===\n'));
-            const cnsa1FailCount = evaluations.filter(e => !e.cnsa1.compliant).length;
-            const cnsa1InUseFailCount = evaluations.filter(e => !e.cnsa1.compliant && e.inUse).length;
-            const cnsa2FailCount = evaluations.filter(e => !e.cnsa2.compliant).length;
+            const cnsa1NonCompliantCount = evaluations.filter(e => e.cnsa1.status === 'non_compliant').length;
+            const cnsa1InUseFailCount = evaluations.filter(e => e.cnsa1.status === 'non_compliant' && e.inUse).length;
+            const cnsa1UnknownCount = evaluations.filter(e => e.cnsa1.status === 'unknown').length;
+            const cnsa2NonCompliantCount = evaluations.filter(e => e.cnsa2.status === 'non_compliant').length;
+            const cnsa2UnknownCount = evaluations.filter(e => e.cnsa2.status === 'unknown').length;
             const unusedCount = evaluations.filter(e => !e.inUse).length;
 
             if (suiteFilter === 'CNSA 1.0' || suiteFilter === 'both') {
-                console.log(cnsa1FailCount === 0
-                    ? chalk.green(`✓ CNSA 1.0: All ${evaluations.length} key(s) compliant`)
-                    : chalk.red(`✗ CNSA 1.0: ${cnsa1FailCount}/${evaluations.length} key(s) non-compliant`));
+                if (cnsa1NonCompliantCount === 0) {
+                    console.log(cnsa1UnknownCount === 0
+                        ? chalk.green(`✓ CNSA 1.0: All ${evaluations.length} key(s) compliant`)
+                        : chalk.green(`✓ CNSA 1.0: ${evaluations.length - cnsa1UnknownCount}/${evaluations.length} key(s) confirmed compliant (${cnsa1UnknownCount} unverifiable — see note below)`));
+                } else {
+                    console.log(chalk.red(`✗ CNSA 1.0: ${cnsa1NonCompliantCount}/${evaluations.length} key(s) non-compliant`));
+                }
 
-                if (!strict && !usageScanIncomplete && cnsa1FailCount > 0 && cnsa1InUseFailCount < cnsa1FailCount) {
-                    console.log(chalk.gray(`  (${cnsa1FailCount - cnsa1InUseFailCount} of those are unused and won't fail the command; pass --strict to include them)`));
+                if (!strict && !usageScanIncomplete && cnsa1NonCompliantCount > 0 && cnsa1InUseFailCount < cnsa1NonCompliantCount) {
+                    console.log(chalk.gray(`  (${cnsa1NonCompliantCount - cnsa1InUseFailCount} of those are unused and won't fail the command; pass --strict to include them)`));
                 }
             }
             if (suiteFilter === 'CNSA 2.0' || suiteFilter === 'both') {
-                console.log(cnsa2FailCount === 0
-                    ? chalk.green(`✓ CNSA 2.0: All ${evaluations.length} key(s) compliant`)
-                    : chalk.yellow(`⚠ CNSA 2.0: ${cnsa2FailCount}/${evaluations.length} key(s) non-compliant (post-quantum migration not yet complete)`));
+                if (cnsa2NonCompliantCount === 0) {
+                    console.log(cnsa2UnknownCount === 0
+                        ? chalk.green(`✓ CNSA 2.0: All ${evaluations.length} key(s) compliant`)
+                        : chalk.green(`✓ CNSA 2.0: ${evaluations.length - cnsa2UnknownCount}/${evaluations.length} key(s) confirmed compliant (${cnsa2UnknownCount} unverifiable — see note below)`));
+                } else {
+                    console.log(chalk.yellow(`⚠ CNSA 2.0: ${cnsa2NonCompliantCount}/${evaluations.length} key(s) non-compliant (post-quantum migration not yet complete)`));
+                }
             }
             console.log(chalk.cyan(`ℹ Usage: ${evaluations.length - unusedCount}/${evaluations.length} key(s) actively referenced by a tenant, application, identity provider, webhook, or entity type`));
+
+            const unverifiableKeys = computeUnverifiableKeys(evaluations, suiteFilter);
+
+            if (unverifiableKeys.length > 0) {
+                console.log(chalk.yellow(`\n? Compliance unverifiable for ${unverifiableKeys.length} key(s): FusionAuth doesn't report a length for HMAC secrets or for some RSA/EC keys, so these can't be confirmed compliant or non-compliant. Review manually:`));
+                for (const {key, suites} of unverifiableKeys) {
+                    console.log(chalk.yellow(`  - "${key.name}" (${key.id}): ${key.algorithm} — ${suites.join(', ')}`));
+                }
+                if (!quiet) {
+                    console.log(chalk.gray(`  Guidance: regenerate each with an explicit, known-length secret/modulus (HMAC: at least ${CNSA_MIN_HMAC_KEY_BITS} bits; RSA: at least ${CNSA1_MIN_RSA_MODULUS_BITS} bits), or confirm the existing length against your own records.`));
+                }
+            }
 
             if (usageScanIncomplete) {
                 console.log(chalk.yellow('\n⚠ Usage scan incomplete: one or more lookups (tenants, applications, identity providers, webhooks, or entity types) did not complete successfully — this could be a permissions issue, a server error, or a network problem.'));

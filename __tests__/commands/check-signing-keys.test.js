@@ -10,6 +10,7 @@ import {
   isRelevantlyCompliant,
   isBlockingFailure,
   shouldShowInQuietMode,
+  computeUnverifiableKeys,
   buildKeyUsageIndex,
   isOpenIdConnectShadowKey,
   isNonSigningSecret,
@@ -77,10 +78,12 @@ describe('evaluateCnsa1()', () => {
     assert.match(result.reasons[0], /3072/)
   })
 
-  test('RSA with unknown length is non-compliant', () => {
+  test('RSA with unknown length is status "unknown" with guidance, not a confirmed failure', () => {
     const result = evaluateCnsa1('RS384', null)
     assert.equal(result.compliant, false)
+    assert.equal(result.status, 'unknown')
     assert.match(result.reasons[0], /unknown/)
+    assert.match(result.guidance, /3072/)
   })
 
   test('HS384/HS512 with a key >= 256 bits are compliant (HMAC is symmetric, not vulnerable to Shor\'s algorithm)', () => {
@@ -95,10 +98,12 @@ describe('evaluateCnsa1()', () => {
     assert.match(result.reasons[0], /256/)
   })
 
-  test('HS384/HS512 with unknown key length are non-compliant', () => {
+  test('HS384/HS512 with unknown key length are status "unknown" with guidance, not a confirmed failure', () => {
     const result = evaluateCnsa1('HS512', null)
     assert.equal(result.compliant, false)
+    assert.equal(result.status, 'unknown')
     assert.match(result.reasons[0], /unknown/)
+    assert.match(result.guidance, /256/)
   })
 
   test('HS256 is non-compliant regardless of key length (SHA-256 below CNSA hash minimum)', () => {
@@ -141,6 +146,14 @@ describe('evaluateCnsa2()', () => {
 
   test('HS384/HS512 with a key < 256 bits are non-compliant', () => {
     assert.equal(evaluateCnsa2('HS384', 128).compliant, false)
+  })
+
+  test('HS384/HS512 with unknown key length are status "unknown" with guidance, not a confirmed failure', () => {
+    const result = evaluateCnsa2('HS384', null)
+    assert.equal(result.compliant, false)
+    assert.equal(result.status, 'unknown')
+    assert.match(result.reasons[0], /unknown/)
+    assert.match(result.guidance, /256/)
   })
 })
 
@@ -215,6 +228,34 @@ describe('shouldShowInQuietMode()', () => {
 
   test('a non-compliant unused key is shown when the usage scan was incomplete, even without --strict', () => {
     assert.equal(shouldShowInQuietMode(nonCompliantUnused, 'both', false, true), true)
+  })
+})
+
+describe('computeUnverifiableKeys()', () => {
+  test('includes a key whose CNSA 1.0 length is unknown, with the right suite(s) listed', () => {
+    const evaluations = [
+      evaluateKey({ id: 'key-1', name: 'Unknown HMAC', algorithm: 'HS384', type: 'HMAC' }),
+    ]
+    const result = computeUnverifiableKeys(evaluations, 'both')
+    assert.equal(result.length, 1)
+    assert.equal(result[0].key.id, 'key-1')
+    assert.deepEqual(result[0].suites, ['CNSA 1.0', 'CNSA 2.0'])
+  })
+
+  test('excludes a key that is confirmed compliant or non-compliant (no unknown status)', () => {
+    const evaluations = [
+      evaluateKey({ id: 'key-1', name: 'Good RSA', algorithm: 'RS384', length: 4096, type: 'RSA' }),
+      evaluateKey({ id: 'key-2', name: 'Bad RSA', algorithm: 'RS256', length: 4096, type: 'RSA' }),
+    ]
+    assert.deepEqual(computeUnverifiableKeys(evaluations, 'both'), [])
+  })
+
+  test('only reports suites that are in scope for --suite', () => {
+    const evaluations = [
+      evaluateKey({ id: 'key-1', name: 'Unknown HMAC', algorithm: 'HS384', type: 'HMAC' }),
+    ]
+    assert.deepEqual(computeUnverifiableKeys(evaluations, 'CNSA 1.0')[0].suites, ['CNSA 1.0'])
+    assert.deepEqual(computeUnverifiableKeys(evaluations, 'CNSA 2.0')[0].suites, ['CNSA 2.0'])
   })
 })
 

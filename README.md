@@ -260,6 +260,15 @@ For each key, both its **algorithm** and **key/curve length** are evaluated:
 
 A note on HS256: it's flagged non-compliant under both suites because CNSA's published SHA-384 hash minimum applies to "all hashing use" with no stated HMAC exception — this tool follows that literally. It's worth being precise about *why*, though: HMAC's forgery-resistance depends on the underlying hash behaving as a secure PRF, not on its collision resistance, so SHA-256's comparatively weaker collision margin (the reason CNSA requires SHA-384+ for signatures and general hashing) doesn't carry over to HMAC the same way. A 256-bit HMAC-SHA256 key still gives ~128-bit forgery resistance against a quantum adversary. This tool still reports HS256 as non-compliant, since its job is to check against the published standard as written rather than substitute its own cryptanalysis — but the failure reflects a literal reading of the document, not a claim that HS256 is broken.
 
+### Keys FusionAuth Doesn't Report a Length For
+
+FusionAuth doesn't report a `length` for HMAC keys (HS384/HS512), and occasionally doesn't for RSA/EC keys either, so compliance with the suite's minimum key length can't be confirmed from the API response alone. Rather than guessing, these keys are reported as **unverifiable** instead of compliant or non-compliant:
+
+- In the per-key listing, an unverifiable key still shows its name, algorithm, and usage, but no CNSA 1.0/2.0 verdict line for the affected suite(s) — that verdict is intentionally deferred.
+- A single consolidated note at the end of the summary lists every unverifiable key together, with guidance on how to resolve it (regenerate the key with an explicit, known-length secret/modulus, or confirm the existing length against your own records).
+- In `--json` output, each affected key's `cnsa1`/`cnsa2` object has `"status": "unknown"` (instead of `"compliant"`/`"non_compliant"`) and a `guidance` string, and the top-level `unverifiableKeys` array lists them with the suite(s) affected.
+- For exit-code and `--quiet` purposes, an unverifiable key is still treated like a non-compliant one (shown/blocking unless unused) — it just isn't labeled as a confirmed failure.
+
 ### Exit Code and `--strict`
 
 By default, a non-compliant CNSA 1.0 key only causes a non-zero exit code if it's actually referenced somewhere (a tenant/application's `jwtConfiguration`, an identity provider, a webhook, or an entity type — see "Key Usage Detection" below). An unused non-compliant key is still reported, but doesn't fail the command, since it isn't signing anything and poses no real exposure.
