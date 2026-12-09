@@ -19,7 +19,9 @@ process.on('unhandledRejection', (reason) => {
 const fusionString = figlet.textSync('Fusion').split('\n');
 const authString = figlet.textSync('Auth').split('\n');
 fusionString.forEach((line, i) => {
-  console.log(chalk.white(line) + chalk.hex('#F58320')(authString[i]));
+  // Decorative banner only — printed to stderr so stdout stays clean for
+  // commands whose output is meant to be piped or parsed (e.g. --json).
+  console.error(chalk.white(line) + chalk.hex('#F58320')(authString[i]));
 });
 
 const program = new Command();
