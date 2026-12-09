@@ -323,7 +323,10 @@ export async function logEvent(eventName:string, eventDetails:any = {}) {
     if (!config.globalConfig.telemetryNoWarn) {
         // Add global config that turns warning off
         updateGlobalConfig({telemetryNoWarn: true})
-        console.log(boxen(
+        // Printed to stderr — this is an informational notice, not command
+        // output, and shouldn't pollute stdout for commands meant to be piped
+        // or parsed (e.g. --json).
+        console.error(boxen(
             chalk.greenBright.bold('By default, we collect a small amount of anonymous data around CLI usage\n\nYou can disable telemetry by running ') 
             + chalk.magentaBright.bold("npx fusionauth telemetry:disable"), 
         {

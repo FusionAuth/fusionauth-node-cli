@@ -1,3 +1,59 @@
+# [1.11.0-next.3](https://github.com/FusionAuth/fusionauth-node-cli/compare/v1.11.0-next.2...v1.11.0-next.3) (2026-12-09)
+
+
+### Bug Fixes
+
+* tidies up spacing in changelog and catches prerelease version up ([9cff94d](https://github.com/FusionAuth/fusionauth-node-cli/commit/9cff94df5972d1ed26162b7383259635d3ec8e5e))
+
+# [1.11.0-next.2](https://github.com/FusionAuth/fusionauth-node-cli/compare/v1.11.0-next.1...v1.11.0-next.2) (2026-12-09)
+
+### Bug Fixes
+
+* continues catching up the prerelease branches ([0d5da46](https://github.com/FusionAuth/fusionauth-node-cli/commit/0d5da4637baf2b93f17133897360c1ab31fead2d))
+* fixes issue with semantic releases by skipping a patch ([c02fe54](https://github.com/FusionAuth/fusionauth-node-cli/commit/c02fe54d72549c9306c44e1a2171c014c7656257))
+
+# [1.11.0-next.2](https://github.com/FusionAuth/fusionauth-node-cli/compare/v1.11.0-next.1...v1.11.0-next.2) (2026-12-09)
+
+### Bug Fixes
+
+* continues catching up the prerelease branches ([0d5da46](https://github.com/FusionAuth/fusionauth-node-cli/commit/0d5da4637baf2b93f17133897360c1ab31fead2d))
+* fixes issue with semantic releases by skipping a patch ([c02fe54](https://github.com/FusionAuth/fusionauth-node-cli/commit/c02fe54d72549c9306c44e1a2171c014c7656257))
+
+# [1.11.0-next.2](https://github.com/FusionAuth/fusionauth-node-cli/compare/v1.11.0-next.1...v1.11.0-next.2) (2026-12-09)
+
+### Bug Fixes
+
+* fixes issue with semantic releases by skipping a patch ([c02fe54](https://github.com/FusionAuth/fusionauth-node-cli/commit/c02fe54d72549c9306c44e1a2171c014c7656257))
+
+# [1.11.0-next.1](https://github.com/FusionAuth/fusionauth-node-cli/compare/v1.10.0...v1.11.0-next.1) (2026-12-09)
+
+
+### Features
+
+* **pqc-check:** adds command to check signing keys against NSA CNSA compliance ([16d8a3f](https://github.com/FusionAuth/fusionauth-node-cli/commit/16d8a3f7fa1f420ae29bc41668e20d7dcc3769f8))
+
+# [1.11.0-next.1](https://github.com/FusionAuth/fusionauth-node-cli/compare/v1.10.0...v1.11.0-next.1) (2026-12-09)
+
+
+
+### Features
+
+* **pqc-check:** adds command to check signing keys against NSA CNSA compliance ([16d8a3f](https://github.com/FusionAuth/fusionauth-node-cli/commit/16d8a3f7fa1f420ae29bc41668e20d7dcc3769f8))
+
+# [1.11.0-next.1](https://github.com/FusionAuth/fusionauth-node-cli/compare/v1.10.0...v1.11.0-next.1) (2026-12-09)
+
+
+### Features
+
+* **pqc-check:** adds command to check signing keys against NSA CNSA compliance ([16d8a3f](https://github.com/FusionAuth/fusionauth-node-cli/commit/16d8a3f7fa1f420ae29bc41668e20d7dcc3769f8))
+
+# [1.11.0-next.3](https://github.com/FusionAuth/fusionauth-node-cli/compare/v1.10.0...v1.11.0-next.1) (2026-12-09)
+
+
+### Features
+
+* **pqc-check:** adds command to check signing keys against NSA CNSA compliance ([16d8a3f](https://github.com/FusionAuth/fusionauth-node-cli/commit/16d8a3f7fa1f420ae29bc41668e20d7dcc3769f8))
+
 # [1.11.0-next.2](https://github.com/FusionAuth/fusionauth-node-cli/compare/v1.11.0-next.1...v1.11.0-next.2) (2026-11-23)
 
 
