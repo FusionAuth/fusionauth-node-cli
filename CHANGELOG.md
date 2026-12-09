@@ -1,3 +1,10 @@
+# [1.11.0-next.3](https://github.com/FusionAuth/fusionauth-node-cli/compare/v1.11.0-next.2...v1.11.0-next.3) (2026-12-09)
+
+
+### Bug Fixes
+
+* tidies up spacing in changelog and catches prerelease version up ([9cff94d](https://github.com/FusionAuth/fusionauth-node-cli/commit/9cff94df5972d1ed26162b7383259635d3ec8e5e))
+
 # [1.11.0-next.2](https://github.com/FusionAuth/fusionauth-node-cli/compare/v1.11.0-next.1...v1.11.0-next.2) (2026-12-09)
 
 ### Bug Fixes
