@@ -5,6 +5,13 @@
 
 * **pqc-check:** adds command to check signing keys against NSA CNSA compliance ([16d8a3f](https://github.com/FusionAuth/fusionauth-node-cli/commit/16d8a3f7fa1f420ae29bc41668e20d7dcc3769f8))
 
+# [1.11.0-next.1](https://github.com/FusionAuth/fusionauth-node-cli/compare/v1.10.0...v1.11.0-next.1) (2026-12-09)
+
+
+### Features
+
+* **pqc-check:** adds command to check signing keys against NSA CNSA compliance ([16d8a3f](https://github.com/FusionAuth/fusionauth-node-cli/commit/16d8a3f7fa1f420ae29bc41668e20d7dcc3769f8))
+
 # [1.11.0-next.3](https://github.com/FusionAuth/fusionauth-node-cli/compare/v1.10.0...v1.11.0-next.1) (2026-12-09)
 
 
