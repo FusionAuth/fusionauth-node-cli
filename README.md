@@ -40,6 +40,9 @@ Currently, the CLI supports the following commands:
   - `fusionauth check:oauth-2-1` - Checks FusionAuth configuration for OAuth 2.1 compliance.
 - Signing key CNSA (post-quantum) compliance check
   - `fusionauth check:signing-keys` - Checks all FusionAuth signing keys against NSA CNSA 1.0/2.0 post-quantum guidance.
+- Signing key rotation
+  - `fusionauth signing-key:rotate --target <tenant|application> --id <id> --old-key-id <keyId> [--new-key-id <keyId>]` - Rotates the access and/or id token signing key for a tenant or application, generating a new key (or reusing `--new-key-id`) and keeping the old key as a verification key so existing tokens stay valid until they expire.
+  - `fusionauth signing-key:prune [--yes] [--json]` - Finds and deletes signing keys that aren't referenced by any tenant, application, identity provider, webhook, or entity type (e.g. old keys left over after rotation).
 - Applications (beta)
   - `fusionauth application:create --name <name> --profile <spa|native|webapp> --redirect-uri <uri...> [--authorized-origin-url <url...>]` - Create an application in one of a few pre-defined, standard security profiles (spa, native, or webapp), automatically configuring the associated OAuth/JWT settings (and CORS headers, for spa — native apps don't go through a browser's CORS enforcement, so this is skipped for native). `--authorized-origin-url` is required if the app will make cross-origin requests from the browser, since enabling CORS alone doesn't allow any origin through — the origin still needs to be added to the system's CORS allowlist.
   - `fusionauth application:create [--name <name>] --data <json|@file.json>` - Create an application from a full custom JSON configuration, for cases the standard profiles don't cover. The JSON's own `name` field is used unless `--name` is explicitly passed, in which case it overrides the JSON.
@@ -311,3 +314,42 @@ Usage detection works by scanning tenants, applications, identity providers, web
 Note that FusionAuth's Key API does not always return a `length` for HMAC keys (the secret itself isn't returned by default), which is why some HMAC keys may show up as "length is unknown" even when they're in active use.
 
 For more information, see the NSA advisory ["Immediate Actions to Push Toward Post-Quantum"](https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF) (PP-26-4956).
+
+## Signing Key Rotation
+
+FusionAuth does not rotate signing keys automatically — rotation is the admin's responsibility. `signing-key:rotate` and `signing-key:prune` automate the zero-downtime process described in [Signing Key Rotation](https://fusionauth.io/docs/security/tokens-and-keys/signing-key-rotation) and this [community post](https://fusionauth.io/community/forum/topic/3438/how-often-does-fusionauth-rotate-jwt-signing-keys):
+
+1. A new key is generated (or an existing key is reused via `--new-key-id`).
+2. The tenant's or application's `accessTokenKeyId`/`idTokenKeyId` is switched to the new key.
+3. The old key is added to `accessTokenVerificationKeyIds`/`idTokenVerificationKeyIds` (requires FusionAuth 1.69.0+) so tokens already signed with it keep validating until they expire.
+4. Once every token signed by the old key has expired, run `signing-key:prune` to delete it.
+
+`signing-key:rotate` never deletes the old key — that's a separate, explicit step.
+
+### Usage
+
+```bash
+# Rotate both access and id token signing keys for a tenant, generating a new key
+# with the same algorithm/length as the old one
+fusionauth signing-key:rotate --key <api-key> --host <url> --target tenant --id <tenant-id> --old-key-id <old-key-id>
+
+# Rotate an application's keys, reusing an already-created key instead of generating one
+fusionauth signing-key:rotate --key <api-key> --host <url> --target application --id <application-id> --old-key-id <old-key-id> --new-key-id <new-key-id>
+
+# Only rotate the access token (or id token) signing key
+fusionauth signing-key:rotate --key <api-key> --host <url> --target tenant --id <tenant-id> --old-key-id <old-key-id> --access-token-only
+fusionauth signing-key:rotate --key <api-key> --host <url> --target tenant --id <tenant-id> --old-key-id <old-key-id> --id-token-only
+
+# Generate the new key with an explicit name/algorithm/length instead of inheriting the old key's
+fusionauth signing-key:rotate --key <api-key> --host <url> --target tenant --id <tenant-id> --old-key-id <old-key-id> --name "2026 Rotation" --algorithm RS384 --length 3072
+
+# Find (and, after confirmation, delete) signing keys no longer referenced by any
+# tenant, application, identity provider, webhook, or entity type
+fusionauth signing-key:prune --key <api-key> --host <url>
+
+# Skip the confirmation prompt (e.g. in scripts/CI)
+fusionauth signing-key:prune --key <api-key> --host <url> --yes
+```
+
+`signing-key:prune` refuses to delete anything if its usage scan (tenants, applications, identity providers, webhooks, entity types) was incomplete, since "unused" can't be trusted in that case. FusionAuth-managed OpenID Connect shadow keys and generic `Secret`-type entries are excluded from candidates, same as `check:signing-keys`.
+

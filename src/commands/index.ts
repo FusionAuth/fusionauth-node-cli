@@ -19,6 +19,8 @@ export * from './lambda-delete.js';
 export * from './lambda-retrieve.js';
 export * from './message-download.js';
 export * from './message-upload.js';
+export * from './signing-key-rotate.js';
+export * from './signing-key-prune.js';
 export * from './telemetry/index.js'
 export * from './theme-watch.js';
 export * from './theme-upload.js';
